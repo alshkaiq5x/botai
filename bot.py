@@ -203,6 +203,49 @@ async def handle_utterance(session: Session, pcm: bytes):
         session.busy = False
 
 
+def patch_dave_transitions():
+    """discord.py لا يبلّغ جلسة davey بالانتقالات (prepare/execute) فتبقى ready=False للأبد.
+    نبلّغها هنا: بعد commit/welcome نستدعي prepare_transition، والانتقال 0 ينفَّذ فوراً."""
+    import struct
+    from discord.gateway import DiscordVoiceWebSocket as WS
+    from discord.voice_state import VoiceConnectionState as VCS
+
+    orig_binary = WS.received_binary_message
+    orig_execute = VCS._execute_transition
+
+    async def received_binary_message(self, msg):
+        await orig_binary(self, msg)
+        try:
+            state = self._connection
+            session = state.dave_session
+            if session is None or len(msg) < 5 or msg[2] not in (29, 30):
+                return
+            tid = struct.unpack_from(">H", msg, 3)[0]
+            if tid == 0 and not session.ready:
+                session.prepare_transition(0, state.dave_protocol_version)
+                session.execute_transition(0)
+                print(f"DAVE transition 0 executed: ready={session.ready} status={session.status}")
+            elif tid != 0:
+                session.prepare_transition(tid, state.dave_protocol_version)
+        except Exception as e:
+            print(f"DAVE transition patch error: {e!r}")
+
+    async def _execute_transition(self, transition_id):
+        await orig_execute(self, transition_id)
+        try:
+            if self.dave_session is not None:
+                ok = self.dave_session.execute_transition(transition_id)
+                print(f"DAVE transition {transition_id} executed={ok} ready={self.dave_session.ready}")
+        except Exception as e:
+            print(f"DAVE execute error: {e!r}")
+
+    WS.received_binary_message = received_binary_message
+    VCS._execute_transition = _execute_transition
+
+
+patch_dave_transitions()
+
+
 OPUS_SILENCE = b"\xf8\xff\xfe"
 
 
