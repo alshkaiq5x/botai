@@ -192,6 +192,7 @@ async function handleUtterance(session, pcm, userId) {
       return;
     }
         // إذا بالروم أكثر من شخص، يرد فقط لمن يقول "يا علشكا"
+    if (session.music) return; // أثناء الأغنية: فقط أوامر شغل/وكف
     if (!woke) { savePeople(); return; }
     let reply;
     try { reply = await think(session, text, person); }
