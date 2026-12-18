@@ -1,14 +1,15 @@
 import asyncio
+import io
 import os
 import tempfile
 import threading
 import time
 import wave
-import io
 
 import discord
 import edge_tts
-from discord import sinks
+from discord import app_commands
+from discord.ext import commands, voice_recv
 from dotenv import load_dotenv
 from groq import Groq
 
@@ -26,8 +27,8 @@ TTS_VOICE = "ar-IQ-BasselNeural"  # أو ar-IQ-RanaNeural لصوت بنت
 STT_MODEL = "whisper-large-v3"
 LLM_MODEL = "llama-3.3-70b-versatile"
 SILENCE_GAP = 1.0     # ثواني صمت تعني خلصت جملتك
-MIN_SECONDS = 0.6     # أقل مدة كلام تنقبل (يتجاهل الضوضاء)
-SAMPLE_RATE = 48000   # ديسكورد: 48kHz، ستيريو، 16-bit
+MIN_SECONDS = 0.6     # أقل مدة كلام تنقبل
+SAMPLE_RATE = 48000   # ديسكورد: 48kHz ستيريو 16-bit
 
 SYSTEM_PROMPT = (
     "أنت بوت صوتي بديسكورد. احچي باللهجة العراقية بشكل ودود وطبيعي. "
@@ -35,8 +36,41 @@ SYSTEM_PROMPT = (
     "لا تستخدم إيموجي ولا رموز ولا قوائم ولا markdown."
 )
 
-bot = discord.Bot()
+bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
 sessions = {}  # guild_id -> Session
+
+
+class VADSink(voice_recv.AudioSink):
+    """يجمع صوت كل شخص، والـ watcher يقطعه عند الصمت."""
+
+    def __init__(self, session):
+        super().__init__()
+        self.session = session
+        self.buffers = {}
+        self.last = {}
+        self.lock = threading.Lock()
+        self.seen = set()
+
+    def wants_opus(self) -> bool:
+        return False  # نريد PCM جاهز
+
+    def write(self, user, data):
+        if user is None or self.session.busy or not data.pcm:
+            return
+        if user.id not in self.seen:
+            self.seen.add(user.id)
+            print(f"وصلني صوت من {user}")
+        with self.lock:
+            self.buffers.setdefault(user.id, bytearray()).extend(data.pcm)
+            self.last[user.id] = time.monotonic()
+
+    def clear(self):
+        with self.lock:
+            self.buffers.clear()
+            self.last.clear()
+
+    def cleanup(self):
+        pass
 
 
 class Session:
@@ -46,35 +80,6 @@ class Session:
         self.active = True
         self.history = []
         self.sink = VADSink(self)
-
-
-class VADSink(sinks.Sink):
-    """يجمع صوت كل شخص، والـ watcher يقطعه عند الصمت."""
-
-    def __init__(self, session):
-        super().__init__()
-        self.session = session
-        self.buffers = {}
-        self.last = {}
-        self.lock = threading.Lock()
-
-    def write(self, data, user):
-        if self.session.busy:
-            return
-        with self.lock:
-            self.buffers.setdefault(user, bytearray()).extend(data)
-            self.last[user] = time.monotonic()
-
-    def clear(self):
-        with self.lock:
-            self.buffers.clear()
-            self.last.clear()
-
-    def format_audio(self, audio):
-        pass
-
-    def cleanup(self):
-        pass
 
 
 def pcm_to_wav(pcm: bytes) -> bytes:
@@ -141,7 +146,7 @@ async def handle_utterance(session: Session, pcm: bytes):
         print(f"رديت: {reply}")
         await speak(session, reply)
     except Exception as e:
-        print(f"خطأ: {e}")
+        print(f"خطأ: {e!r}")
     finally:
         session.sink.clear()
         session.busy = False
@@ -165,37 +170,43 @@ async def watcher(session: Session):
             await handle_utterance(session, pcm)
 
 
-async def on_record_done(sink, channel, *args):
-    pass
+@bot.tree.command(name="join", description="يدخل الروم الصوتي مالتك")
+async def join(interaction: discord.Interaction):
+    voice = getattr(interaction.user, "voice", None)
+    if not voice or not voice.channel:
+        return await interaction.response.send_message("ادخل روم صوتي أول وبعدين اكتب الأمر.")
+    if interaction.guild_id in sessions:
+        return await interaction.response.send_message("أني موجود بروم صوتي بالفعل.")
+    await interaction.response.defer()
+    try:
+        vc = await voice.channel.connect(cls=voice_recv.VoiceRecvClient)
+        session = Session(vc)
+        vc.listen(session.sink)
+        sessions[interaction.guild_id] = session
+        asyncio.create_task(watcher(session))
+    except Exception as e:
+        print(f"join error: {e!r}")
+        return await interaction.followup.send(f"فشل الدخول: {e}")
+    await interaction.followup.send("دخلت! احچي وياي.")
 
 
-@bot.slash_command(name="join", description="يدخل الروم الصوتي مالتك")
-async def join(ctx: discord.ApplicationContext):
-    if not ctx.author.voice:
-        return await ctx.respond("ادخل روم صوتي أول وبعدين اكتب الأمر.")
-    if ctx.guild.id in sessions:
-        return await ctx.respond("أني موجود بروم صوتي بالفعل.")
-    await ctx.defer()
-    vc = await ctx.author.voice.channel.connect()
-    session = Session(vc)
-    sessions[ctx.guild.id] = session
-    vc.start_recording(session.sink, on_record_done, ctx.channel)
-    asyncio.create_task(watcher(session))
-    await ctx.respond("دخلت! احچي وياي.")
-
-
-@bot.slash_command(name="leave", description="يطلع من الروم الصوتي")
-async def leave(ctx: discord.ApplicationContext):
-    session = sessions.pop(ctx.guild.id, None)
+@bot.tree.command(name="leave", description="يطلع من الروم الصوتي")
+async def leave(interaction: discord.Interaction):
+    session = sessions.pop(interaction.guild_id, None)
     if not session:
-        return await ctx.respond("ما أني بأي روم صوتي.")
+        return await interaction.response.send_message("ما أني بأي روم صوتي.")
     session.active = False
     try:
-        session.vc.stop_recording()
+        session.vc.stop_listening()
     except Exception:
         pass
     await session.vc.disconnect()
-    await ctx.respond("بالسلامة!")
+    await interaction.response.send_message("بالسلامة!")
+
+
+@bot.event
+async def setup_hook():
+    await bot.tree.sync()
 
 
 @bot.event
