@@ -41,6 +41,9 @@ const SYSTEM_PROMPT =
   "إذا ذكر الشخص معلومة ثابتة عن نفسه (اسمه، شغله، هواياته، شنو يحب) أضف بآخر ردك سطر بهذا الشكل بالضبط: [[حفظ: المعلومة]] وبدون ما تقراه بالرد.";
 
 const DATA_FILE = path.join(process.env.DATA_DIR || path.join(__dirname, "data"), "people.json");
+// GuildMembers intent (privileged) لازم فقط لجلب اسم عضو مو موجود بالكاش.
+// لازم تفعيله من Discord Developer Portal قبل تشغيله وإلا login يفشل.
+const USE_MEMBER_INTENT = process.env.GUILD_MEMBERS_INTENT === "1";
 const YT_RE = /^https?:\/\/(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\/\S+$/i;
 let people = {};
 try { people = JSON.parse(fs.readFileSync(DATA_FILE, "utf8")); } catch {}
@@ -52,13 +55,20 @@ function savePeople() {
 }
 async function getPerson(session, userId) {
   let p = people[userId] || (people[userId] = { name: userId, notes: [], talks: 0 });
-  try {
-    const m = await session.guild.members.fetch(userId);
-    p.name = m.displayName;
-  } catch {}
+  // الكاش يكفي لأن GuildVoiceStates يخزّن أعضاء الروم الصوتي.
+  // fetch يحتاج GuildMembers intent، فنحاوله فقط إذا مفعّل.
+  const cached = session.guild.members.cache.get(userId);
+  if (cached) p.name = cached.displayName;
+  else if (USE_MEMBER_INTENT) {
+    try {
+      const m = await session.guild.members.fetch(userId);
+      p.name = m.displayName;
+    } catch {}
+  }
   return p;
 }
 function roomNames(session) {
+  // session.channel قناة نصية وما عدها members؛ لازم القناة الصوتية.
   const ch = session.guild.channels.cache.get(session.channelId);
   return [...(ch?.members?.values() || [])].filter((m) => !m.user.bot).map((m) => m.displayName);
 }
@@ -71,9 +81,14 @@ if (!DISCORD_TOKEN || !GROQ_API_KEY) {
 
 const groq = new Groq({ apiKey: GROQ_API_KEY });
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildVoiceStates,
+    ...(USE_MEMBER_INTENT ? [GatewayIntentBits.GuildMembers] : []),
+  ],
 });
 const sessions = new Map(); // guildId -> session
+const joining = new Set();  // guildId -> جاري الدخول (نمنع سباق /join المزدوج)
 
 function pcmToWav(pcm) {
   const h = Buffer.alloc(44);
@@ -245,16 +260,23 @@ function listen(session) {
       chunks.push(c);
       if (now - lastLoud > SILENCE_MS || now - t0 > MAX_SECONDS * 1000) stop();
     });
+    let finished = false;
     const finish = () => {
-      session.listening.delete(userId);
+      if (finished) return;
+      finished = true;
+      session.listening.delete(userId); // لازم دايماً، وإلا المستخدم يعلق للأبد
       const pcm = Buffer.concat(chunks);
       if (started && session.active && !session.busy && pcm.length >= RATE * CHANNELS * 2 * MIN_SECONDS) {
         handleUtterance(session, pcm, userId);
       }
     };
     decoder.once("end", finish);
-    decoder.once("error", (e) => { console.log(`decode error: ${e.message}`); });
-    opus.once("error", (e) => { console.log(`stream error: ${e.message}`); });
+    decoder.once("error", (e) => {
+      console.log(`decode error: ${e.message}`);
+      try { opus.unpipe(decoder); opus.destroy(); } catch {}
+      finish();
+    });
+    opus.once("error", (e) => { console.log(`stream error: ${e.message}`); finish(); });
     opus.pipe(decoder);
   });
 }
@@ -272,7 +294,10 @@ async function destroySession(guildId) {
 async function join(interaction) {
   const channel = interaction.member?.voice?.channel;
   if (!channel) return interaction.reply("ادخل روم صوتي أول وبعدين اكتب الأمر.");
-  if (sessions.has(interaction.guildId)) return interaction.reply("أني موجود بروم صوتي بالفعل.");
+  if (sessions.has(interaction.guildId) || joining.has(interaction.guildId)) {
+    return interaction.reply("أني موجود بروم صوتي بالفعل.");
+  }
+  joining.add(interaction.guildId);
   await interaction.deferReply();
   try {
     const connection = joinVoiceChannel({
@@ -309,6 +334,8 @@ async function join(interaction) {
     getVoiceConnection(interaction.guildId)?.destroy();
     sessions.delete(interaction.guildId);
     await interaction.editReply(`فشل الدخول: ${e.message}`);
+  } finally {
+    joining.delete(interaction.guildId);
   }
 }
 
@@ -344,6 +371,8 @@ async function startMusic(session, input) {
   yt.stdout.pipe(ff.stdin);
   yt.stdout.on("error", () => {}); ff.stdin.on("error", () => {});
   yt.on("error", (e) => { err += `yt-dlp: ${e.message}`; });
+  // بدون هذا، غياب ffmpeg يطلق error بلا listener ويطيح العملية كاملة
+  ff.on("error", (e) => { err += `ffmpeg: ${e.message}`; });
   const music = { yt, ff };
   session.music = music;
   try {
