@@ -184,7 +184,7 @@ async function handleUtterance(session, pcm, userId) {
     const PLAY_RE = /(?:شغل|شغّل|شغلي|دز|اسمعني|سمعني)\s+(.{2,})/;
     const pm = text.match(PLAY_RE);
     if (session.music && STOP_RE.test(text)) { stopMusic(session); await post(session, `⏹ ${person.name} وقف الموسيقى`); return; }
-    if (pm && (woke || roomNames(session).length <= 1)) {
+    if (pm && woke) {
       const q = pm[1].replace(/(يا\s*)?علشكا/g, "").replace(/[.،,!؟?]+$/g, "").trim();
       await post(session, `🎵 ${person.name} طلب: ${q}`);
       try { await startMusic(session, q); }
@@ -192,8 +192,8 @@ async function handleUtterance(session, pcm, userId) {
       return;
     }
     if (session.music && !woke) return; // أثناء الأغنية لا يرد إلا إذا انندى
-    // إذا بالروم أكثر من شخص، يرد فقط لمن يقول "يا علشكا"
-    if (!woke && roomNames(session).length > 1) { savePeople(); return; }
+    // يرد فقط إذا انندى باسمه "علشكا"
+    if (!woke) { savePeople(); return; }
     let reply;
     try { reply = await think(session, text, person); }
     catch (e) {
