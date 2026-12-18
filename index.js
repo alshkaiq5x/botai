@@ -23,7 +23,9 @@ const LLM_MODELS = [
 const HALLUCINATIONS = ["ترجمة نانسي", "Amara.org", "اشتركوا في القناة", "شكرا للمشاهدة"];
 const SILENCE_MS = 1000;      // صمت يعني خلصت جملتك
 const MIN_SECONDS = 0.6;      // أقل مدة كلام تنقبل
-const MIN_RMS = 150;          // أقل من هذا = صمت/ضجيج
+const MAX_SECONDS = 20;       // أقصى طول مقطع
+const MIN_RMS = 150;          // متوسط المقطع
+const FRAME_RMS = 400;        // إطار واحد يُعد كلام          // أقل من هذا = صمت/ضجيج
 const RATE = 48000, CHANNELS = 2;
 const SYSTEM_PROMPT =
   "أنت بوت صوتي بديسكورد. احچي باللهجة العراقية بشكل ودود وطبيعي. " +
@@ -162,11 +164,28 @@ function listen(session) {
     });
     const decoder = new prism.opus.Decoder({ rate: RATE, channels: CHANNELS, frameSize: 960 });
     const chunks = [];
-    decoder.on("data", (c) => chunks.push(c));
+    // VAD على الطاقة: ديسكورد يرسل حزم باستمرار حتى مع الضجيج، فما نعتمد على انقطاع الحزم
+    let started = false, lastLoud = 0, preroll = [];
+    const t0 = Date.now();
+    const stop = () => { opus.unpipe(decoder); opus.destroy(); decoder.end(); };
+    decoder.on("data", (c) => {
+      const loud = rms(c) >= FRAME_RMS;
+      const now = Date.now();
+      if (loud) { started = true; lastLoud = now; }
+      if (!started) {
+        preroll.push(c);
+        if (preroll.length > 10) preroll.shift(); // ~200ms قبل الكلام
+        if (now - t0 > 5000) stop(); // ما في كلام فعلي
+        return;
+      }
+      if (preroll.length) { chunks.push(...preroll); preroll = []; }
+      chunks.push(c);
+      if (now - lastLoud > SILENCE_MS || now - t0 > MAX_SECONDS * 1000) stop();
+    });
     const finish = () => {
       session.listening.delete(userId);
       const pcm = Buffer.concat(chunks);
-      if (session.active && !session.busy && pcm.length >= RATE * CHANNELS * 2 * MIN_SECONDS) {
+      if (started && session.active && !session.busy && pcm.length >= RATE * CHANNELS * 2 * MIN_SECONDS) {
         handleUtterance(session, pcm, userId);
       }
     };
