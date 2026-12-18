@@ -265,6 +265,14 @@ async def watcher(session: Session):
             await handle_utterance(session, pcm)
 
 
+async def clear_stale_voice(guild):
+    """بعد إعادة تشغيل البوت يبقى ديسكورد شايف البوت بالروم؛ نطلعه قبل الدخول من جديد."""
+    if guild and guild.me and guild.me.voice and guild.voice_client is None:
+        print("stale voice state: leaving first")
+        await guild.change_voice_state(channel=None)
+        await asyncio.sleep(2)
+
+
 @bot.tree.command(name="join", description="يدخل الروم الصوتي مالتك")
 async def join(interaction: discord.Interaction):
     voice = getattr(interaction.user, "voice", None)
@@ -274,11 +282,20 @@ async def join(interaction: discord.Interaction):
         return await interaction.response.send_message("أني موجود بروم صوتي بالفعل.")
     await interaction.response.defer()
     try:
+        await clear_stale_voice(interaction.guild)
         vc = await voice.channel.connect(cls=voice_recv.VoiceRecvClient)
         session = Session(vc, interaction.channel)
         vc.listen(session.sink)
         enable_dave_decrypt(vc)
         sessions[interaction.guild_id] = session
+        ds = getattr(vc._connection, "dave_session", None)
+        for _ in range(20):
+            if ds is None or ds.ready:
+                break
+            await asyncio.sleep(0.25)
+            ds = getattr(vc._connection, "dave_session", None)
+        print(f"DAVE after join: proto={vc._connection.dave_protocol_version} "
+              f"ready={getattr(ds, 'ready', None)} status={getattr(ds, 'status', None)}")
         asyncio.create_task(watcher(session))
     except Exception as e:
         print(f"join error: {e!r}")
@@ -308,6 +325,11 @@ async def setup_hook():
 @bot.event
 async def on_ready():
     print(f"شغال كـ {bot.user}")
+    for g in bot.guilds:
+        try:
+            await clear_stale_voice(g)
+        except Exception as e:
+            print(f"stale cleanup error: {e!r}")
 
 
 bot.run(os.environ["DISCORD_TOKEN"])
