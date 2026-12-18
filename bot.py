@@ -6,6 +6,7 @@ import threading
 import time
 import wave
 
+import davey
 import discord
 import edge_tts
 from discord import app_commands
@@ -152,6 +153,31 @@ async def handle_utterance(session: Session, pcm: bytes):
         session.busy = False
 
 
+OPUS_SILENCE = b"\xf8\xff\xfe"
+
+
+def enable_dave_decrypt(vc):
+    """voice-recv لا يفك تشفير DAVE (E2EE)، نفكه هنا بعد فك تشفير النقل."""
+    decryptor = vc._reader.decryptor
+    orig = decryptor.decrypt_rtp
+    conn = vc._connection
+
+    def decrypt_rtp(packet):
+        data = orig(packet)
+        session = getattr(conn, "dave_session", None)
+        if not session or not conn.dave_protocol_version:
+            return data
+        uid = vc._ssrc_to_id.get(packet.ssrc)
+        if uid is None or not session.ready:
+            return OPUS_SILENCE
+        try:
+            return bytes(session.decrypt(uid, davey.MediaType.audio, data))
+        except Exception:
+            return OPUS_SILENCE
+
+    decryptor.decrypt_rtp = decrypt_rtp
+
+
 async def watcher(session: Session):
     sink = session.sink
     min_bytes = int(SAMPLE_RATE * 2 * 2 * MIN_SECONDS)
@@ -182,6 +208,7 @@ async def join(interaction: discord.Interaction):
         vc = await voice.channel.connect(cls=voice_recv.VoiceRecvClient)
         session = Session(vc)
         vc.listen(session.sink)
+        enable_dave_decrypt(vc)
         sessions[interaction.guild_id] = session
         asyncio.create_task(watcher(session))
     except Exception as e:
