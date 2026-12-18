@@ -179,11 +179,12 @@ async function handleUtterance(session, pcm, userId) {
     person.talks++;
     // أوامر صوتية للموسيقى: "شغل <اسم أغنية>" / "وكف"
     const STOP_RE = /^\W*(وكف|وقف|اطفي|أطفي|سكت|كافي)/;
-    const PLAY_RE = /(?:شغل|شغّل|شغلي|دز|اسمعني|سمعني)\s+(.{2,})/;
+    const PLAY_RE = /(?:شغل|شغّل|شغلي|شغال|شغلو|دز|اسمعني|سمعني)\s+(.{2,})/;
     const pm = text.match(PLAY_RE);
     if (session.music && STOP_RE.test(text)) { stopMusic(session); await post(session, `⏹ ${person.name} وقف الموسيقى`); return; }
     if (pm) {
       const q = pm[1].replace(/[.،,!؟?]+$/g, "").trim();
+      console.log(`music request: ${q}`);
       await post(session, `🎵 ${person.name} طلب: ${q}`);
       try { await startMusic(session, q); }
       catch (e) { await post(session, `⚠️ ما كدرت أشغل: ${e.message}`); }
@@ -343,6 +344,7 @@ async function startMusic(session, input) {
     console.log(`play failed: ${err}`);
     throw new Error(err.slice(0, 300) || "timeout");
   }
+  console.log(`music playing: ${target}`);
   session.player.once(AudioPlayerStatus.Idle, () => { if (session.music === music) stopMusic(session); });
 }
 
