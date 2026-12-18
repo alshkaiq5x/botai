@@ -208,12 +208,12 @@ def enable_dave_decrypt(vc):
     orig = decryptor.decrypt_rtp
     conn = vc._connection
 
-    stats = {"ok": 0, "unknown": 0, "fail": 0, "plain": 0}
+    stats = {"ok": 0, "no_uid": 0, "not_ready": 0, "fail": 0, "plain": 0}
 
     def report(kind, err=None):
         stats[kind] += 1
         n = sum(stats.values())
-        if n == 1 or n % 500 == 0 or (kind == "fail" and stats["fail"] <= 3):
+        if n == 1 or n % 100 == 0 or (kind == "fail" and stats["fail"] <= 3):
             print(f"DAVE stats: {stats} {err!r}" if err else f"DAVE stats: {stats}")
 
     def decrypt_rtp(packet):
@@ -224,7 +224,13 @@ def enable_dave_decrypt(vc):
             return data
         uid = vc._ssrc_to_id.get(packet.ssrc)
         if uid is None or not session.ready:
-            report("unknown")
+            report("no_uid" if uid is None else "not_ready")
+            n = stats["no_uid"] + stats["not_ready"]
+            if n <= 3 or n % 200 == 0:
+                print(
+                    f"DAVE skip: uid={uid} ready={session.ready} status={session.status} "
+                    f"proto={conn.dave_protocol_version} ssrcs={dict(vc._ssrc_to_id)} pkt_ssrc={packet.ssrc}"
+                )
             return OPUS_SILENCE
         try:
             out = bytes(session.decrypt(uid, davey.MediaType.audio, data))
