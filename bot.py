@@ -80,8 +80,9 @@ class VADSink(voice_recv.AudioSink):
 
 
 class Session:
-    def __init__(self, vc):
+    def __init__(self, vc, channel=None):
         self.vc = vc
+        self.channel = channel  # روم النص لإرسال الردود والأخطاء
         self.busy = False
         self.active = True
         self.history = []
@@ -150,6 +151,15 @@ async def speak(session: Session, text: str):
             pass
 
 
+async def post(session: Session, text: str):
+    if not session.channel:
+        return
+    try:
+        await session.channel.send(text[:1900])
+    except Exception as e:
+        print(f"فشل إرسال النص: {e!r}")
+
+
 async def handle_utterance(session: Session, pcm: bytes):
     session.busy = True
     try:
@@ -157,11 +167,22 @@ async def handle_utterance(session: Session, pcm: bytes):
         if len(text) < 2:
             return
         print(f"سمعت: {text}")
-        reply = await asyncio.to_thread(think, session, text)
+        try:
+            reply = await asyncio.to_thread(think, session, text)
+        except Exception as e:
+            print(f"خطأ LLM: {e!r}")
+            await post(session, f"🎤 سمعت: {text}\n⚠️ خطأ بالرد: {e}")
+            return
         print(f"رديت: {reply}")
-        await speak(session, reply)
+        await post(session, f"🎤 {text}\n🤖 {reply}")
+        try:
+            await speak(session, reply)
+        except Exception as e:
+            print(f"خطأ صوت: {e!r}")
+            await post(session, f"⚠️ فشل الرد الصوتي: {e}")
     except Exception as e:
         print(f"خطأ: {e!r}")
+        await post(session, f"⚠️ خطأ: {e}")
     finally:
         session.sink.clear()
         session.busy = False
@@ -220,7 +241,7 @@ async def join(interaction: discord.Interaction):
     await interaction.response.defer()
     try:
         vc = await voice.channel.connect(cls=voice_recv.VoiceRecvClient)
-        session = Session(vc)
+        session = Session(vc, interaction.channel)
         vc.listen(session.sink)
         enable_dave_decrypt(vc)
         sessions[interaction.guild_id] = session
