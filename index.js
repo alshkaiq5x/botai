@@ -38,7 +38,8 @@ const SYSTEM_PROMPT =
   "خلي ردودك قصيرة جداً (جملة أو جملتين) لأنها تنقرا بالصوت. " +
   "لا تستخدم إيموجي ولا رموز ولا قوائم ولا markdown. " +
   "ترد على كل شخص باسمه وتتعامل وياه حسب اللي تعرفه عنه. " +
-  "إذا ذكر الشخص معلومة ثابتة عن نفسه (اسمه، شغله، هواياته، شنو يحب) أضف بآخر ردك سطر بهذا الشكل بالضبط: [[حفظ: المعلومة]] وبدون ما تقراه بالرد.";
+  "إذا ذكر الشخص معلومة ثابتة عن نفسه (اسمه، شغله، هواياته، شنو يحب) أضف بآخر ردك سطر بهذا الشكل بالضبط: [[حفظ: المعلومة]] وبدون ما تقراه بالرد. " +
+  "إذا ناداك المتكلم أو طلب منك إنك أنت تنزل أو تطلع أو تغادر الروم الصوتي، ودّعه بجملة قصيرة وأضف بآخر ردك: [[خروج]] بدون ما تقراها (أما إذا هو يودعك لأنه هو طالع فلا تضيفها).";
 
 const DATA_FILE = path.join(process.env.DATA_DIR || path.join(__dirname, "data"), "people.json");
 // GuildMembers intent (privileged) لازم فقط لجلب اسم عضو مو موجود بالكاش.
@@ -71,6 +72,68 @@ function roomNames(session) {
   // session.channel قناة نصية وما عدها members؛ لازم القناة الصوتية.
   const ch = session.guild.channels.cache.get(session.channelId);
   return [...(ch?.members?.values() || [])].filter((m) => !m.user.bot).map((m) => m.displayName);
+}
+function normAr(s) {
+  return s
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, "")
+    .replace(/[أإآ]/g, "ا")
+    .replace(/ة/g, "ه")
+    .replace(/[.,،!؟?;:"'()[\]{}\-_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+function escRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+function botNames(session) {
+  const raw = [
+    "بوت", "البوت", "يابوت", "يبوت",
+    client.user?.username,
+    client.user?.globalName,
+    session.guild.members.me?.displayName,
+  ];
+  const set = new Set();
+  for (const r of raw) {
+    if (!r) continue;
+    const n = normAr(r);
+    if (n.length >= 2) set.add(escRe(n));
+    for (const part of n.split(" ")) {
+      if (part.length >= 3) set.add(escRe(part));
+    }
+  }
+  return [...set];
+}
+function isLeaveCommand(session, text) {
+  const t = normAr(text);
+  if (!t) return false;
+  // استثناء النفي أو الأسئلة أو الكلام عن النفس ("شلون انزل لعبة"، "راح انزل"، "بوت لا تنزل")
+  if (/(?:^|\s)(?:لا|مو|ما|لحد|شلون|كيف|وين|ليش|متى|يمتى|اريد|راح|رح|خل|خلي|جاي|كاعد|دا)\s+(?:انزل|تنزل|نزل|اطلع|تطلع|غادر|تغادر|افصل|تفصل)(?:\s|$)/.test(t)) {
+    return false;
+  }
+  const names = botNames(session).join("|");
+  const verb = "(?:انزل|تنزل|نزل|اطلع|تطلع|غادر|تغادر|افصل|تفصل)";
+  const pre = "(?:يا|يلا|هاي|هلو|اسمع|اقول|اكول|حبيبي|عيني|كافي|بلا\\s+زحمه|مشكور|شكرا)";
+  const tail = "(?:من\\s+(?:الروم|القناه|الصوت|الاتصال|المكالمه)|بره|برا|هسه|يلا|شويه|عيني|حبيبي|بلا\\s+زحمه|مشكور|شكرا)";
+
+  // 1) مناداة البوت + أمر النزول/الخروج ("يا بوت انزل"، "بوت اطلع من الروم"، "انزل يا بوت")
+  const calledBefore = new RegExp(
+    `^(?:${pre}\\s+)*(?:${names})\\s+(?:(?:${pre}|تقدر|تكدر)\\s+)*${verb}(?:\\s+${tail})*$`, "i"
+  );
+  const calledAfter = new RegExp(
+    `^(?:${pre}\\s+)*${verb}(?:\\s+${tail})*\\s+(?:يا\\s+)?(?:${names})(?:\\s+${tail})*$`, "i"
+  );
+  if (calledBefore.test(t) || calledAfter.test(t)) return true;
+
+  // 2) أمر صريح بمغادرة الروم ("انزل من الروم"، "اطلع من القناة")
+  const explicitRoom = new RegExp(
+    `^(?:${pre}\\s+)*${verb}\\s+من\\s+(?:الروم|القناه|الصوت|الاتصال|المكالمه)(?:\\s+${tail})*$`, "i"
+  );
+  if (explicitRoom.test(t)) return true;
+
+  // 3) إذا المتكلم وحده ويا البوت بالروم وگال مباشرة "انزل" / "اطلع" / "غادر"
+  if (roomNames(session).length <= 1) {
+    const solo = new RegExp(`^(?:${pre}\\s+)*${verb}(?:\\s+${tail})*$`, "i");
+    if (solo.test(t)) return true;
+  }
+  return false;
 }
 
 const { DISCORD_TOKEN, GROQ_API_KEY } = process.env;
@@ -156,10 +219,12 @@ async function think(session, text, person) {
     if (note && !person.notes.includes(note)) person.notes.push(note);
     person.notes = person.notes.slice(-15);
   }
+  const leave = /\[\[\s*خروج\s*\]\]/.test(reply);
   reply = reply.replace(/\[\[[^\]]*\]\]/g, "").trim();
+  if (leave && !reply) reply = `تدلل ${person.name}، بالسلامة!`;
   savePeople();
   session.history.push({ role: "assistant", content: reply });
-  return reply;
+  return { reply, leave };
 }
 
 async function speak(session, text) {
@@ -192,6 +257,18 @@ async function handleUtterance(session, pcm, userId) {
     console.log(`heard: ${text}`);
     const person = await getPerson(session, userId);
     person.talks++;
+    // أمر صوتي لمغادرة الروم: "يا بوت انزل" / "بوت اطلع" / "انزل من الروم"
+    if (isLeaveCommand(session, text)) {
+      console.log(`voice leave requested by ${person.name}: ${text}`);
+      savePeople();
+      stopMusic(session);
+      const bye = `تدلل ${person.name}، بالسلامة!`;
+      await post(session, `🎤 ${person.name}: ${text}\n👋 ${bye}`);
+      try { if (session.active) await speak(session, bye); }
+      catch (e) { console.log(`TTS error on leave: ${e.message}`); }
+      await destroySession(session.guild.id);
+      return;
+    }
     // أوامر صوتية للموسيقى: "شغل <اسم أغنية>" / "وكف"
     const STOP_RE = /^\W*(وكف|وقف|اطفي|أطفي|سكت|كافي)/;
     const PLAY_RE = /(?:شغل|شغّل|شغلي|شغال|شغلو|دز|اسمعني|سمعني)\s+(.{2,})/;
@@ -205,20 +282,21 @@ async function handleUtterance(session, pcm, userId) {
       catch (e) { await post(session, `⚠️ ما كدرت أشغل: ${e.message}`); }
       return;
     }
-    if (session.music) return; // أثناء الأغنية: فقط أوامر شغل/وكف
-    let reply;
-    try { reply = await think(session, text, person); }
+    if (session.music) return; // أثناء الأغنية: فقط أوامر شغل/وكف/انزل
+    let reply, leave = false;
+    try { ({ reply, leave } = await think(session, text, person)); }
     catch (e) {
       console.log(`LLM error: ${e.message}`);
       return post(session, `🎤 سمعت: ${text}\n⚠️ خطأ بالرد: ${e.message}`);
     }
-    console.log(`replied: ${reply}`);
-    await post(session, `🎤 ${person.name}: ${text}\n🤖 ${reply}`);
-    try { await speak(session, reply); }
+    console.log(`replied: ${reply}${leave ? " [leaving]" : ""}`);
+    await post(session, `🎤 ${person.name}: ${text}\n${leave ? "👋" : "🤖"} ${reply}`);
+    try { if (session.active) await speak(session, reply); }
     catch (e) {
       console.log(`TTS error: ${e.message}`);
-      await post(session, `⚠️ فشل الرد الصوتي: ${e.message}`);
+      if (!leave) await post(session, `⚠️ فشل الرد الصوتي: ${e.message}`);
     }
+    if (leave) await destroySession(session.guild.id);
   } catch (e) {
     console.log(`error: ${e.stack || e}`);
     await post(session, `⚠️ خطأ: ${e.message}`);
