@@ -178,7 +178,7 @@ async function handleUtterance(session, pcm, userId) {
     console.log(`heard: ${text}`);
     const person = await getPerson(session, userId);
     person.talks++;
-    const woke = WAKE_RE.test(text);
+    const woke = true; // كلمة النداء ملغاة: يرد على الكل
     // أوامر صوتية للموسيقى: "علشكا شغل <اسم أغنية>" / "وكف"
     const STOP_RE = /^\W*((يا\s*)?علشكا\W*)?(وكف|وقف|اطفي|أطفي|سكت|كافي)/;
     const PLAY_RE = /(?:شغل|شغّل|شغلي|دز|اسمعني|سمعني)\s+(.{2,})/;
@@ -191,8 +191,7 @@ async function handleUtterance(session, pcm, userId) {
       catch (e) { await post(session, `⚠️ ما كدرت أشغل: ${e.message}`); }
       return;
     }
-    if (session.music && !woke) return; // أثناء الأغنية لا يرد إلا إذا انندى
-    // إذا بالروم أكثر من شخص، يرد فقط لمن يقول "يا علشكا"
+        // إذا بالروم أكثر من شخص، يرد فقط لمن يقول "يا علشكا"
     if (!woke) { savePeople(); return; }
     let reply;
     try { reply = await think(session, text, person); }
