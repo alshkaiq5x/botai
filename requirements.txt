@@ -1,0 +1,5 @@
+py-cord[voice]
+groq
+edge-tts
+python-dotenv
+PyNaCl
