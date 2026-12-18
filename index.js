@@ -41,7 +41,9 @@ const SYSTEM_PROMPT =
   "إذا ذكر الشخص معلومة ثابتة عن نفسه (اسمه، شغله، هواياته، شنو يحب) أضف بآخر ردك سطر بهذا الشكل بالضبط: [[حفظ: المعلومة]] وبدون ما تقراه بالرد. " +
   "إذا ناداك المتكلم أو طلب منك إنك أنت تنزل أو تطلع أو تغادر الروم الصوتي، ودّعه بجملة قصيرة وأضف بآخر ردك: [[خروج]] بدون ما تقراها (أما إذا هو يودعك لأنه هو طالع فلا تضيفها).";
 
-const DATA_FILE = path.join(process.env.DATA_DIR || path.join(__dirname, "data"), "people.json");
+// على Railway نستخدم مسار الـ volume تلقائياً حتى تبقى الذاكرة بعد كل نشر
+const DATA_DIR = process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH || path.join(__dirname, "data");
+const DATA_FILE = path.join(DATA_DIR, "people.json");
 // GuildMembers intent (privileged) لازم فقط لجلب اسم عضو مو موجود بالكاش.
 // لازم تفعيله من Discord Developer Portal قبل تشغيله وإلا login يفشل.
 const USE_MEMBER_INTENT = process.env.GUILD_MEMBERS_INTENT === "1";
@@ -85,7 +87,7 @@ function normAr(s) {
 function escRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
 function botNames(session) {
   const raw = [
-    "بوت", "البوت", "يابوت", "يبوت",
+    "بوت", "البوت", "بوتي", "يابوت", "يبوت", "روبوت",
     client.user?.username,
     client.user?.globalName,
     session.guild.members.me?.displayName,
@@ -221,7 +223,10 @@ async function think(session, text, person) {
   }
   const leave = /\[\[\s*خروج\s*\]\]/.test(reply);
   reply = reply.replace(/\[\[[^\]]*\]\]/g, "").trim();
-  if (leave && !reply) reply = `تدلل ${person.name}، بالسلامة!`;
+  // الرد ممكن يطلع فاضي لو الموديل رجّع بس وسوم [[حفظ]]/[[خروج]]؛ ما نبعث نص فاضي للـ TTS
+  if (!reply) {
+    reply = leave ? `تدلل ${person.name}، بالسلامة!` : `سمعتك ${person.name}، بس ما طلع عندي رد هالمرة.`;
+  }
   savePeople();
   session.history.push({ role: "assistant", content: reply });
   return { reply, leave };
@@ -291,7 +296,7 @@ async function handleUtterance(session, pcm, userId) {
     }
     console.log(`replied: ${reply}${leave ? " [leaving]" : ""}`);
     await post(session, `🎤 ${person.name}: ${text}\n${leave ? "👋" : "🤖"} ${reply}`);
-    try { if (session.active) await speak(session, reply); }
+    try { if (session.active && reply) await speak(session, reply); }
     catch (e) {
       console.log(`TTS error: ${e.message}`);
       if (!leave) await post(session, `⚠️ فشل الرد الصوتي: ${e.message}`);
@@ -520,4 +525,22 @@ client.once(Events.ClientReady, async (c) => {
 });
 
 process.on("unhandledRejection", (e) => console.log(`unhandled: ${e?.stack || e}`));
-client.login(DISCORD_TOKEN);
+
+// Railway يرسل SIGTERM عند كل نشر/إعادة تشغيل: نطلع من الرومات بهدوء
+// حتى ما يبقى البوت شبح بالقناة الصوتية بعد ما تنشغل النسخة الجديدة.
+async function shutdown(signal) {
+  console.log(`${signal}: shutting down`);
+  for (const guildId of [...sessions.keys()]) {
+    try { await destroySession(guildId); } catch {}
+  }
+  try { client.destroy(); } catch {}
+  process.exit(0);
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+
+// فشل تسجيل الدخول = العملية تموت حتى Railway يعيد التشغيل بدل حاوية "شغالة" بلا بوت
+client.login(DISCORD_TOKEN).catch((e) => {
+  console.log(`login failed: ${e?.message || e}`);
+  process.exit(1);
+});
