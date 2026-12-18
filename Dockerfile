@@ -1,14 +1,10 @@
-FROM python:3.11-slim
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg libopus0 libsodium-dev gcc \
-    && rm -rf /var/lib/apt/lists/*
+FROM node:22-bookworm-slim
 
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY package.json ./
+RUN npm install --omit=dev --ignore-scripts=false && npm cache clean --force
 
-COPY bot.py .
+COPY index.js .
 
-ENV PYTHONUNBUFFERED=1
-CMD ["python", "bot.py"]
+ENV NODE_ENV=production
+CMD ["node", "index.js"]
