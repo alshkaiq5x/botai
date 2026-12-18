@@ -7,6 +7,9 @@ const {
   entersState, EndBehaviorType, StreamType, VoiceConnectionStatus, AudioPlayerStatus,
 } = require("@discordjs/voice");
 const prism = require("prism-media");
+const fs = require("fs");
+const path = require("path");
+const { spawn } = require("child_process");
 const Groq = require("groq-sdk");
 const { MsEdgeTTS, OUTPUT_FORMAT } = require("msedge-tts");
 
@@ -33,7 +36,33 @@ const RATE = 48000, CHANNELS = 2;
 const SYSTEM_PROMPT =
   "أنت بوت صوتي بديسكورد. احچي باللهجة العراقية بشكل ودود وطبيعي. " +
   "خلي ردودك قصيرة جداً (جملة أو جملتين) لأنها تنقرا بالصوت. " +
-  "لا تستخدم إيموجي ولا رموز ولا قوائم ولا markdown.";
+  "لا تستخدم إيموجي ولا رموز ولا قوائم ولا markdown. " +
+  "اسمك علشكا. ترد على كل شخص باسمه وتتعامل وياه حسب اللي تعرفه عنه. " +
+  "إذا ذكر الشخص معلومة ثابتة عن نفسه (اسمه، شغله، هواياته، شنو يحب) أضف بآخر ردك سطر بهذا الشكل بالضبط: [[حفظ: المعلومة]] وبدون ما تقراه بالرد.";
+
+const WAKE_RE = /(يا\s*)?علشكا|علش?كه/;
+const DATA_FILE = path.join(process.env.DATA_DIR || path.join(__dirname, "data"), "people.json");
+const YT_RE = /^https?:\/\/(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\/\S+$/i;
+let people = {};
+try { people = JSON.parse(fs.readFileSync(DATA_FILE, "utf8")); } catch {}
+function savePeople() {
+  try {
+    fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
+    fs.writeFileSync(DATA_FILE, JSON.stringify(people, null, 1));
+  } catch (e) { console.log(`save people failed: ${e.message}`); }
+}
+async function getPerson(session, userId) {
+  let p = people[userId] || (people[userId] = { name: userId, notes: [], talks: 0 });
+  try {
+    const m = await session.guild.members.fetch(userId);
+    p.name = m.displayName;
+  } catch {}
+  return p;
+}
+function roomNames(session) {
+  const ch = session.guild.channels.cache.get(session.channelId);
+  return [...(ch?.members?.values() || [])].filter((m) => !m.user.bot).map((m) => m.displayName);
+}
 
 const { DISCORD_TOKEN, GROQ_API_KEY } = process.env;
 if (!DISCORD_TOKEN || !GROQ_API_KEY) {
@@ -73,15 +102,19 @@ async function transcribe(pcm) {
   return (typeof r === "string" ? r : r.text || "").trim();
 }
 
-async function think(session, text) {
-  session.history.push({ role: "user", content: text });
+async function think(session, text, person) {
+  const others = roomNames(session);
+  const ctx = `\n\nالمتكلم الحين: ${person.name}.` +
+    (person.notes.length ? ` شتعرف عنه: ${person.notes.join("؛ ")}.` : " ما تعرف عنه شي بعد.") +
+    (others.length ? ` الموجودين بالروم: ${others.join("، ")}.` : "");
+  session.history.push({ role: "user", content: `${person.name}: ${text}` });
   session.history = session.history.slice(-10);
   let reply = "";
   for (const model of [...new Set(LLM_MODELS)]) {
     try {
       const resp = await groq.chat.completions.create({
         model, max_tokens: 600, temperature: 0.7,
-        messages: [{ role: "system", content: SYSTEM_PROMPT }, ...session.history],
+        messages: [{ role: "system", content: SYSTEM_PROMPT + ctx }, ...session.history],
       });
       reply = (resp.choices?.[0]?.message?.content || "").replace(/<think>[\s\S]*?<\/think>/g, "").trim();
       if (reply) break;
@@ -104,6 +137,13 @@ async function think(session, text) {
     session.history.pop();
     throw new Error("الموديلات ما رجعت أي رد (أو غير متاحة بحساب Groq)");
   }
+  for (const m of reply.matchAll(/\[\[\s*حفظ\s*:\s*([^\]]+)\]\]/g)) {
+    const note = m[1].trim();
+    if (note && !person.notes.includes(note)) person.notes.push(note);
+    person.notes = person.notes.slice(-15);
+  }
+  reply = reply.replace(/\[\[[^\]]*\]\]/g, "").trim();
+  savePeople();
   session.history.push({ role: "assistant", content: reply });
   return reply;
 }
@@ -135,14 +175,19 @@ async function handleUtterance(session, pcm, userId) {
       return;
     }
     console.log(`heard: ${text}`);
+    const person = await getPerson(session, userId);
+    person.talks++;
+    const woke = WAKE_RE.test(text);
+    // إذا بالروم أكثر من شخص، يرد فقط لمن يقول "يا علشكا"
+    if (!woke && roomNames(session).length > 1) { savePeople(); return; }
     let reply;
-    try { reply = await think(session, text); }
+    try { reply = await think(session, text, person); }
     catch (e) {
       console.log(`LLM error: ${e.message}`);
       return post(session, `🎤 سمعت: ${text}\n⚠️ خطأ بالرد: ${e.message}`);
     }
     console.log(`replied: ${reply}`);
-    await post(session, `🎤 ${text}\n🤖 ${reply}`);
+    await post(session, `🎤 ${person.name}: ${text}\n🤖 ${reply}`);
     try { await speak(session, reply); }
     catch (e) {
       console.log(`TTS error: ${e.message}`);
@@ -159,7 +204,7 @@ async function handleUtterance(session, pcm, userId) {
 function listen(session) {
   const { receiver } = session.connection;
   receiver.speaking.on("start", (userId) => {
-    if (session.busy || session.listening.has(userId)) return;
+    if (session.busy || session.music || session.listening.has(userId)) return;
     if (userId === client.user.id) return;
     session.listening.add(userId);
     if (!session.seen.has(userId)) {
@@ -208,6 +253,7 @@ async function destroySession(guildId) {
   if (!s) return;
   s.active = false;
   sessions.delete(guildId);
+  stopMusic(s);
   s.player.stop(true);
   try { s.connection.destroy(); } catch {}
 }
@@ -232,6 +278,7 @@ async function join(interaction) {
     connection.subscribe(player);
     const session = {
       connection, player, channel: interaction.channel, history: [],
+      guild: channel.guild, channelId: channel.id, music: null,
       busy: false, active: true, listening: new Set(), seen: new Set(),
     };
     sessions.set(interaction.guildId, session);
@@ -254,6 +301,47 @@ async function join(interaction) {
   }
 }
 
+function stopMusic(session) {
+  if (!session.music) return false;
+  const m = session.music;
+  session.music = null;
+  try { m.yt.kill("SIGKILL"); } catch {}
+  try { m.ff.kill("SIGKILL"); } catch {}
+  session.player.stop(true);
+  return true;
+}
+
+async function play(interaction) {
+  const session = sessions.get(interaction.guildId);
+  if (!session) return interaction.reply("خليني أدخل الروم أول بأمر /join.");
+  const url = interaction.options.getString("url", true).trim();
+  if (!YT_RE.test(url)) return interaction.reply("هذا مو رابط يوتيوب صحيح.");
+  await interaction.deferReply();
+  stopMusic(session);
+  const yt = spawn("yt-dlp", ["-q", "-f", "bestaudio/best", "--no-playlist", "-o", "-", url],
+    { stdio: ["ignore", "pipe", "pipe"] });
+  const ff = spawn("ffmpeg", ["-loglevel", "error", "-i", "pipe:0", "-vn", "-f", "s16le",
+    "-ar", "48000", "-ac", "2", "pipe:1"], { stdio: ["pipe", "pipe", "pipe"] });
+  let err = "";
+  yt.stderr.on("data", (d) => { err += d; });
+  ff.stderr.on("data", (d) => { err += d; });
+  yt.stdout.pipe(ff.stdin);
+  yt.stdout.on("error", () => {}); ff.stdin.on("error", () => {});
+  const music = { yt, ff };
+  session.music = music;
+  const resource = createAudioResource(ff.stdout, { inputType: StreamType.Raw });
+  session.player.play(resource);
+  try {
+    await entersState(session.player, AudioPlayerStatus.Playing, 30_000);
+  } catch {
+    if (session.music === music) stopMusic(session);
+    console.log(`play failed: ${err}`);
+    return interaction.editReply(`ما كدرت أشغل الرابط. ${err.slice(0, 300)}`);
+  }
+  session.player.once(AudioPlayerStatus.Idle, () => { if (session.music === music) stopMusic(session); });
+  await interaction.editReply(`شغلت: ${url}`);
+}
+
 async function leave(interaction) {
   if (!sessions.has(interaction.guildId)) return interaction.reply("ما أني بأي روم صوتي.");
   await destroySession(interaction.guildId);
@@ -264,6 +352,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
   if (!interaction.isChatInputCommand() || !interaction.guildId) return;
   try {
     if (interaction.commandName === "join") await join(interaction);
+    else if (interaction.commandName === "play") await play(interaction);
+    else if (interaction.commandName === "stop") {
+      const s = sessions.get(interaction.guildId);
+      await interaction.reply(s && stopMusic(s) ? "وقفت الموسيقى." : "ماكو شي يشتغل.");
+    }
     else if (interaction.commandName === "leave") await leave(interaction);
   } catch (e) { console.log(`command error: ${e.stack || e}`); }
 });
@@ -272,6 +365,9 @@ client.once(Events.ClientReady, async (c) => {
   console.log(`logged in as ${c.user.tag}`);
   const commands = [
     new SlashCommandBuilder().setName("join").setDescription("يدخل الروم الصوتي مالتك"),
+    new SlashCommandBuilder().setName("play").setDescription("يشغل رابط يوتيوب بالروم الصوتي")
+      .addStringOption((o) => o.setName("url").setDescription("رابط يوتيوب").setRequired(true)),
+    new SlashCommandBuilder().setName("stop").setDescription("يوقف الموسيقى"),
     new SlashCommandBuilder().setName("leave").setDescription("يطلع من الروم الصوتي"),
   ].map((x) => x.toJSON());
   await new REST().setToken(DISCORD_TOKEN).put(Routes.applicationCommands(c.user.id), { body: commands });
