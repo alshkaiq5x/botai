@@ -44,6 +44,10 @@ SYSTEM_PROMPT = (
     "لا تستخدم إيموجي ولا رموز ولا قوائم ولا markdown."
 )
 
+import logging
+for _n in ("discord.voice_state", "discord.gateway"):
+    logging.getLogger(_n).setLevel(logging.DEBUG)  # لتشخيص DAVE/MLS
+
 bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
 sessions = {}  # guild_id -> Session
 
@@ -229,7 +233,7 @@ def enable_dave_decrypt(vc):
             if n <= 3 or n % 200 == 0:
                 print(
                     f"DAVE skip: uid={uid} ready={session.ready} status={session.status} "
-                    f"proto={conn.dave_protocol_version} ssrcs={dict(vc._ssrc_to_id)} pkt_ssrc={packet.ssrc}"
+                    f"epoch={session.epoch} users={session.get_user_ids()} proto={conn.dave_protocol_version} ssrcs={dict(vc._ssrc_to_id)} pkt_ssrc={packet.ssrc}"
                 )
             return OPUS_SILENCE
         try:
