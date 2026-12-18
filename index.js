@@ -149,6 +149,7 @@ async function think(session, text, person) {
 }
 
 async function speak(session, text) {
+  stopMusic(session);
   const tts = new MsEdgeTTS();
   await tts.setMetadata(TTS_VOICE, OUTPUT_FORMAT.WEBM_24KHZ_16BIT_MONO_OPUS);
   const { audioStream } = tts.toStream(text);
@@ -178,6 +179,19 @@ async function handleUtterance(session, pcm, userId) {
     const person = await getPerson(session, userId);
     person.talks++;
     const woke = WAKE_RE.test(text);
+    // أوامر صوتية للموسيقى: "علشكا شغل <اسم أغنية>" / "وكف"
+    const STOP_RE = /^\W*((يا\s*)?علشكا\W*)?(وكف|وقف|اطفي|أطفي|سكت|كافي)/;
+    const PLAY_RE = /(?:شغل|شغّل|شغلي|دز|اسمعني|سمعني)\s+(.{2,})/;
+    const pm = text.match(PLAY_RE);
+    if (session.music && STOP_RE.test(text)) { stopMusic(session); await post(session, `⏹ ${person.name} وقف الموسيقى`); return; }
+    if (pm && (woke || roomNames(session).length <= 1)) {
+      const q = pm[1].replace(/(يا\s*)?علشكا/g, "").replace(/[.،,!؟?]+$/g, "").trim();
+      await post(session, `🎵 ${person.name} طلب: ${q}`);
+      try { await startMusic(session, q); }
+      catch (e) { await post(session, `⚠️ ما كدرت أشغل: ${e.message}`); }
+      return;
+    }
+    if (session.music && !woke) return; // أثناء الأغنية لا يرد إلا إذا انندى
     // إذا بالروم أكثر من شخص، يرد فقط لمن يقول "يا علشكا"
     if (!woke && roomNames(session).length > 1) { savePeople(); return; }
     let reply;
@@ -204,7 +218,7 @@ async function handleUtterance(session, pcm, userId) {
 function listen(session) {
   const { receiver } = session.connection;
   receiver.speaking.on("start", (userId) => {
-    if (session.busy || session.music || session.listening.has(userId)) return;
+    if (session.busy || session.listening.has(userId)) return;
     if (userId === client.user.id) return;
     session.listening.add(userId);
     if (!session.seen.has(userId)) {
@@ -311,14 +325,10 @@ function stopMusic(session) {
   return true;
 }
 
-async function play(interaction) {
-  const session = sessions.get(interaction.guildId);
-  if (!session) return interaction.reply("خليني أدخل الروم أول بأمر /join.");
-  const url = interaction.options.getString("url", true).trim();
-  if (!YT_RE.test(url)) return interaction.reply("هذا مو رابط يوتيوب صحيح.");
-  await interaction.deferReply();
+async function startMusic(session, input) {
   stopMusic(session);
-  const yt = spawn("yt-dlp", ["-q", "-f", "bestaudio/best", "--no-playlist", "-o", "-", url],
+  const target = YT_RE.test(input) ? input : `ytsearch1:${input}`;
+  const yt = spawn("yt-dlp", ["-q", "-f", "bestaudio/best", "--no-playlist", "-o", "-", target],
     { stdio: ["ignore", "pipe", "pipe"] });
   const ff = spawn("ffmpeg", ["-loglevel", "error", "-i", "pipe:0", "-vn", "-f", "s16le",
     "-ar", "48000", "-ac", "2", "pipe:1"], { stdio: ["pipe", "pipe", "pipe"] });
@@ -329,17 +339,24 @@ async function play(interaction) {
   yt.stdout.on("error", () => {}); ff.stdin.on("error", () => {});
   const music = { yt, ff };
   session.music = music;
-  const resource = createAudioResource(ff.stdout, { inputType: StreamType.Raw });
-  session.player.play(resource);
+  session.player.play(createAudioResource(ff.stdout, { inputType: StreamType.Raw }));
   try {
     await entersState(session.player, AudioPlayerStatus.Playing, 30_000);
   } catch {
     if (session.music === music) stopMusic(session);
     console.log(`play failed: ${err}`);
-    return interaction.editReply(`ما كدرت أشغل الرابط. ${err.slice(0, 300)}`);
+    throw new Error(err.slice(0, 300) || "timeout");
   }
   session.player.once(AudioPlayerStatus.Idle, () => { if (session.music === music) stopMusic(session); });
-  await interaction.editReply(`شغلت: ${url}`);
+}
+
+async function play(interaction) {
+  const session = sessions.get(interaction.guildId);
+  if (!session) return interaction.reply("خليني أدخل الروم أول بأمر /join.");
+  const q = interaction.options.getString("url", true).trim();
+  await interaction.deferReply();
+  try { await startMusic(session, q); await interaction.editReply(`شغلت: ${q}`); }
+  catch (e) { await interaction.editReply(`ما كدرت أشغل: ${e.message}`); }
 }
 
 async function leave(interaction) {
