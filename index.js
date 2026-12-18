@@ -37,10 +37,9 @@ const SYSTEM_PROMPT =
   "أنت بوت صوتي بديسكورد. احچي باللهجة العراقية بشكل ودود وطبيعي. " +
   "خلي ردودك قصيرة جداً (جملة أو جملتين) لأنها تنقرا بالصوت. " +
   "لا تستخدم إيموجي ولا رموز ولا قوائم ولا markdown. " +
-  "اسمك علشكا. ترد على كل شخص باسمه وتتعامل وياه حسب اللي تعرفه عنه. " +
+  "ترد على كل شخص باسمه وتتعامل وياه حسب اللي تعرفه عنه. " +
   "إذا ذكر الشخص معلومة ثابتة عن نفسه (اسمه، شغله، هواياته، شنو يحب) أضف بآخر ردك سطر بهذا الشكل بالضبط: [[حفظ: المعلومة]] وبدون ما تقراه بالرد.";
 
-const WAKE_RE = /(يا\s*)?علشكا|علش?كه/;
 const DATA_FILE = path.join(process.env.DATA_DIR || path.join(__dirname, "data"), "people.json");
 const YT_RE = /^https?:\/\/(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\/\S+$/i;
 let people = {};
@@ -178,22 +177,19 @@ async function handleUtterance(session, pcm, userId) {
     console.log(`heard: ${text}`);
     const person = await getPerson(session, userId);
     person.talks++;
-    const woke = true; // كلمة النداء ملغاة: يرد على الكل
-    // أوامر صوتية للموسيقى: "علشكا شغل <اسم أغنية>" / "وكف"
-    const STOP_RE = /^\W*((يا\s*)?علشكا\W*)?(وكف|وقف|اطفي|أطفي|سكت|كافي)/;
+    // أوامر صوتية للموسيقى: "شغل <اسم أغنية>" / "وكف"
+    const STOP_RE = /^\W*(وكف|وقف|اطفي|أطفي|سكت|كافي)/;
     const PLAY_RE = /(?:شغل|شغّل|شغلي|دز|اسمعني|سمعني)\s+(.{2,})/;
     const pm = text.match(PLAY_RE);
-    if (session.music && woke && STOP_RE.test(text.replace(WAKE_RE, ""))) { stopMusic(session); await post(session, `⏹ ${person.name} وقف الموسيقى`); return; }
-    if (pm && woke) {
-      const q = pm[1].replace(/(يا\s*)?علشكا/g, "").replace(/[.،,!؟?]+$/g, "").trim();
+    if (session.music && STOP_RE.test(text)) { stopMusic(session); await post(session, `⏹ ${person.name} وقف الموسيقى`); return; }
+    if (pm) {
+      const q = pm[1].replace(/[.،,!؟?]+$/g, "").trim();
       await post(session, `🎵 ${person.name} طلب: ${q}`);
       try { await startMusic(session, q); }
       catch (e) { await post(session, `⚠️ ما كدرت أشغل: ${e.message}`); }
       return;
     }
-        // إذا بالروم أكثر من شخص، يرد فقط لمن يقول "يا علشكا"
     if (session.music) return; // أثناء الأغنية: فقط أوامر شغل/وكف
-    if (!woke) { savePeople(); return; }
     let reply;
     try { reply = await think(session, text, person); }
     catch (e) {
