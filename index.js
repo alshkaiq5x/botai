@@ -16,9 +16,12 @@ const TTS_VOICE = process.env.TTS_VOICE || "ar-IQ-BasselNeural"; // أو ar-IQ-R
 const STT_MODEL = "whisper-large-v3";
 const LLM_MODELS = [
   process.env.LLM_MODEL,
+  "openai/gpt-oss-120b",
   "llama-3.3-70b-versatile",
-  "llama-3.1-8b-instant",
+  "qwen/qwen3-32b",
+  "meta-llama/llama-4-scout-17b-16e-instruct",
   "openai/gpt-oss-20b",
+  "llama-3.1-8b-instant",
 ].filter(Boolean);
 const HALLUCINATIONS = ["ترجمة نانسي", "Amara.org", "اشتركوا في القناة", "شكرا للمشاهدة"];
 const SILENCE_MS = 1000;      // صمت يعني خلصت جملتك
@@ -74,16 +77,20 @@ async function think(session, text) {
   session.history.push({ role: "user", content: text });
   session.history = session.history.slice(-10);
   let reply = "";
-  for (const model of [...LLM_MODELS]) {
+  for (const model of [...new Set(LLM_MODELS)]) {
     try {
       const resp = await groq.chat.completions.create({
         model, max_tokens: 600, temperature: 0.7,
         messages: [{ role: "system", content: SYSTEM_PROMPT }, ...session.history],
       });
-      reply = (resp.choices?.[0]?.message?.content || "").trim();
+      reply = (resp.choices?.[0]?.message?.content || "").replace(/<think>[\s\S]*?<\/think>/g, "").trim();
       if (reply) break;
       console.log(`model ${model} returned empty reply, trying next`);
     } catch (e) {
+      if (e.status === 429 || e.status >= 500) {
+        console.log(`model ${model} rate-limited/failing (${e.status}), trying next`);
+        continue; // حد مؤقت: نجرب اللي بعده بدون ما نحذف الموديل
+      }
       if (e.status === 404 || e.status === 403) {
         console.log(`model ${model} unavailable: ${e.message}`);
         LLM_MODELS.splice(LLM_MODELS.indexOf(model), 1);
