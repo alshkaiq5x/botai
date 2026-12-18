@@ -16,7 +16,12 @@ const { MsEdgeTTS, OUTPUT_FORMAT } = require("msedge-tts");
 // DAVE (E2EE) handshake and per-packet decrypt are done inside @discordjs/voice.
 
 const TTS_VOICE = process.env.TTS_VOICE || "ar-IQ-BasselNeural"; // أو ar-IQ-RanaNeural
-const STT_MODEL = "whisper-large-v3";
+const STT_MODELS = [
+  process.env.STT_MODEL,
+  "whisper-large-v3-turbo",
+  "whisper-large-v3",
+].filter(Boolean);
+const sttCooldownUntil = new Map(); // model -> timestamp ms
 const LLM_MODELS = [
   process.env.LLM_MODEL,
   "openai/gpt-oss-120b",
@@ -28,10 +33,11 @@ const LLM_MODELS = [
 ].filter(Boolean);
 const HALLUCINATIONS = ["ترجمة نانسي", "Amara.org", "اشتركوا في القناة", "شكرا للمشاهدة"];
 const SILENCE_MS = 1000;      // صمت يعني خلصت جملتك
-const MIN_SECONDS = 0.6;      // أقل مدة كلام تنقبل
+const MIN_SECONDS = 0.7;      // أقل مدة كلام تنقبل
 const MAX_SECONDS = 20;       // أقصى طول مقطع
-const MIN_RMS = 150;          // متوسط المقطع
+const MIN_RMS = 180;          // متوسط المقطع
 const FRAME_RMS = 400;        // إطار واحد يُعد كلام          // أقل من هذا = صمت/ضجيج
+const MIN_LOUD_FRAMES = 8;    // أقل عدد إطارات كلام فعلي (~160ms) لتجنب استهلاك الحد على طقات المايك
 const RATE = 48000, CHANNELS = 2;
 const SYSTEM_PROMPT =
   "أنت بوت صوتي بديسكورد. احچي باللهجة العراقية بشكل ودود وطبيعي. " +
@@ -173,12 +179,71 @@ function rms(pcm) {
   return Math.sqrt(sum / n);
 }
 
+function parseRetryMs(e) {
+  const h = e?.headers?.get?.("retry-after") ?? e?.headers?.["retry-after"];
+  if (h && !Number.isNaN(Number(h))) return Math.max(5_000, Number(h) * 1000);
+  const msg = String(e?.message || "");
+  const m = msg.match(/try again in\s+(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?/i);
+  if (m && (m[1] || m[2] || m[3])) {
+    const ms = ((Number(m[1]) || 0) * 3600 + (Number(m[2]) || 0) * 60 + (Number(m[3]) || 0)) * 1000;
+    if (ms > 0) return Math.max(5_000, Math.ceil(ms));
+  }
+  return 60_000;
+}
+
+function formatWait(ms) {
+  const sec = Math.ceil(ms / 1000);
+  if (sec < 60) return `${sec} ثانية`;
+  const mins = Math.ceil(sec / 60);
+  if (mins < 60) return `${mins} دقيقة`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem ? `${hrs} ساعة و${rem} دقيقة` : `${hrs} ساعة`;
+}
+
 async function transcribe(pcm) {
-  const file = await Groq.toFile(pcmToWav(pcm), "speech.wav", { type: "audio/wav" });
-  const r = await groq.audio.transcriptions.create({
-    file, model: STT_MODEL, language: "ar", response_format: "text",
-  });
-  return (typeof r === "string" ? r : r.text || "").trim();
+  const now = Date.now();
+  const models = [...new Set(STT_MODELS)];
+  const ready = models.filter((m) => (sttCooldownUntil.get(m) || 0) <= now);
+  if (!ready.length) {
+    const nextAt = Math.min(...models.map((m) => sttCooldownUntil.get(m) || now));
+    const err = new Error("STT rate limited");
+    err.code = "STT_RATE_LIMIT";
+    err.retryAfterMs = Math.max(1000, nextAt - now);
+    throw err;
+  }
+  const wav = pcmToWav(pcm);
+  let lastErr = null;
+  for (const model of ready) {
+    try {
+      const file = await Groq.toFile(wav, "speech.wav", { type: "audio/wav" });
+      const r = await groq.audio.transcriptions.create({
+        file, model, language: "ar", response_format: "text",
+      });
+      return (typeof r === "string" ? r : r.text || "").trim();
+    } catch (e) {
+      lastErr = e;
+      if (e.status === 429) {
+        const waitMs = parseRetryMs(e);
+        sttCooldownUntil.set(model, Date.now() + waitMs);
+        console.log(`STT ${model} rate-limited for ${Math.ceil(waitMs / 1000)}s, trying fallback`);
+        continue;
+      }
+      if (e.status >= 500) {
+        console.log(`STT ${model} server error (${e.status}), trying fallback`);
+        continue;
+      }
+      throw e;
+    }
+  }
+  if (lastErr?.status === 429) {
+    const nextAt = Math.min(...models.map((m) => sttCooldownUntil.get(m) || Date.now() + 60_000));
+    const err = new Error("STT rate limited");
+    err.code = "STT_RATE_LIMIT";
+    err.retryAfterMs = Math.max(1000, nextAt - Date.now());
+    throw err;
+  }
+  throw lastErr || new Error("فشل التحويل الصوتي");
 }
 
 async function think(session, text, person) {
@@ -254,7 +319,20 @@ async function handleUtterance(session, pcm, userId) {
     const level = rms(pcm);
     console.log(`utterance user=${userId} ${(pcm.length / (RATE * CHANNELS * 2)).toFixed(1)}s rms=${level.toFixed(0)}`);
     if (level < MIN_RMS) return;
-    const text = await transcribe(pcm);
+    let text;
+    try {
+      text = await transcribe(pcm);
+    } catch (e) {
+      if (e.code === "STT_RATE_LIMIT") {
+        const now = Date.now();
+        if (now >= (session.rateNoticeUntil || 0)) {
+          session.rateNoticeUntil = now + Math.min(e.retryAfterMs, 5 * 60_000);
+          await post(session, `⏳ وصلت الحد اليومي لتحويل الصوت على Groq، رح أرجع أسمعكم بعد ${formatWait(e.retryAfterMs)}.`);
+        }
+        return;
+      }
+      throw e;
+    }
     if (text.length < 2 || HALLUCINATIONS.some((h) => text.includes(h))) {
       console.log(`ignored suspicious transcript: ${JSON.stringify(text)}`);
       return;
@@ -326,13 +404,13 @@ function listen(session) {
     const decoder = new prism.opus.Decoder({ rate: RATE, channels: CHANNELS, frameSize: 960 });
     const chunks = [];
     // VAD على الطاقة: ديسكورد يرسل حزم باستمرار حتى مع الضجيج، فما نعتمد على انقطاع الحزم
-    let started = false, lastLoud = 0, preroll = [];
+    let started = false, lastLoud = 0, loudFrames = 0, preroll = [];
     const t0 = Date.now();
     const stop = () => { opus.unpipe(decoder); opus.destroy(); decoder.end(); };
     decoder.on("data", (c) => {
       const loud = rms(c) >= FRAME_RMS;
       const now = Date.now();
-      if (loud) { started = true; lastLoud = now; }
+      if (loud) { started = true; lastLoud = now; loudFrames++; }
       if (!started) {
         preroll.push(c);
         if (preroll.length > 10) preroll.shift(); // ~200ms قبل الكلام
@@ -349,7 +427,7 @@ function listen(session) {
       finished = true;
       session.listening.delete(userId); // لازم دايماً، وإلا المستخدم يعلق للأبد
       const pcm = Buffer.concat(chunks);
-      if (started && session.active && !session.busy && pcm.length >= RATE * CHANNELS * 2 * MIN_SECONDS) {
+      if (started && loudFrames >= MIN_LOUD_FRAMES && session.active && !session.busy && pcm.length >= RATE * CHANNELS * 2 * MIN_SECONDS) {
         handleUtterance(session, pcm, userId);
       }
     };
