@@ -29,8 +29,8 @@ STT_MODEL = "whisper-large-v3"
 LLM_MODELS = [m for m in [
     os.environ.get("LLM_MODEL"),
     "llama-3.3-70b-versatile",
-    "openai/gpt-oss-20b",
     "llama-3.1-8b-instant",
+    "openai/gpt-oss-20b",
 ] if m]
 SILENCE_GAP = 1.0     # ثواني صمت تعني خلصت جملتك
 MIN_SECONDS = 0.6     # أقل مدة كلام تنقبل
@@ -112,22 +112,26 @@ def transcribe(pcm: bytes) -> str:
 def think(session: Session, text: str) -> str:
     session.history.append({"role": "user", "content": text})
     session.history = session.history[-10:]
-    resp = None
+    reply = ""
     for model in list(LLM_MODELS):
         try:
             resp = groq.chat.completions.create(
                 model=model,
                 messages=[{"role": "system", "content": SYSTEM_PROMPT}, *session.history],
-                max_tokens=150,
+                max_tokens=600,
                 temperature=0.7,
             )
-            break
         except (NotFoundError, PermissionDeniedError) as e:
             print(f"موديل {model} غير متاح: {e!r}")
             LLM_MODELS.remove(model)
-    if resp is None:
-        raise RuntimeError("لا يوجد موديل LLM متاح بحساب Groq")
-    reply = resp.choices[0].message.content.strip()
+            continue
+        reply = (resp.choices[0].message.content or "").strip()
+        if reply:
+            break
+        print(f"موديل {model} رجّع رد فارغ، أجرب اللي بعده")
+    if not reply:
+        session.history.pop()
+        raise RuntimeError("الموديلات ما رجعت أي رد (أو غير متاحة بحساب Groq)")
     session.history.append({"role": "assistant", "content": reply})
     return reply
 
