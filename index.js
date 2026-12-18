@@ -322,11 +322,20 @@ function stopMusic(session) {
   return true;
 }
 
+function ytCookiesFile() {
+  const c = process.env.YT_COOKIES;
+  if (!c) return null;
+  const f = "/tmp/yt-cookies.txt";
+  try { fs.writeFileSync(f, c.replace(/\\n/g, "\n")); return f; } catch { return null; }
+}
+
 async function startMusic(session, input) {
   stopMusic(session);
   const target = YT_RE.test(input) ? input : `ytsearch1:${input}`;
-  const yt = spawn("yt-dlp", ["-q", "-f", "bestaudio/best", "--no-playlist", "-o", "-", target],
-    { stdio: ["ignore", "pipe", "pipe"] });
+  const cookies = ytCookiesFile();
+  const args = ["-q", "--no-warnings", "-f", "bestaudio/best", "--no-playlist", "-o", "-"];
+  if (cookies) args.push("--cookies", cookies);
+  const yt = spawn("yt-dlp", [...args, target], { stdio: ["ignore", "pipe", "pipe"] });
   const ff = spawn("ffmpeg", ["-loglevel", "error", "-i", "pipe:0", "-vn", "-f", "s16le",
     "-ar", "48000", "-ac", "2", "pipe:1"], { stdio: ["pipe", "pipe", "pipe"] });
   let err = "";
@@ -334,18 +343,28 @@ async function startMusic(session, input) {
   ff.stderr.on("data", (d) => { err += d; });
   yt.stdout.pipe(ff.stdin);
   yt.stdout.on("error", () => {}); ff.stdin.on("error", () => {});
+  yt.on("error", (e) => { err += `yt-dlp: ${e.message}`; });
   const music = { yt, ff };
   session.music = music;
-  session.player.play(createAudioResource(ff.stdout, { inputType: StreamType.Raw }));
   try {
-    await entersState(session.player, AudioPlayerStatus.Playing, 30_000);
-  } catch {
+    // ننتظر أول بيانات صوت فعلية قبل التشغيل
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("timeout")), 45_000);
+      ff.stdout.once("readable", () => { clearTimeout(t); resolve(); });
+      ff.once("close", () => { clearTimeout(t); reject(new Error("no audio")); });
+    });
+  } catch (e) {
     if (session.music === music) stopMusic(session);
-    console.log(`play failed: ${err}`);
-    throw new Error(err.slice(0, 300) || "timeout");
+    console.log(`play failed (${e.message}): ${err}`);
+    const blocked = /sign in|not a bot|cookies/i.test(err);
+    throw new Error(blocked ? "يوتيوب يحجب سيرفر البوت (يحتاج YT_COOKIES)" : (err.trim().split("\n").pop() || e.message).slice(0, 200));
   }
+  session.player.play(createAudioResource(ff.stdout, { inputType: StreamType.Raw }));
   console.log(`music playing: ${target}`);
-  session.player.once(AudioPlayerStatus.Idle, () => { if (session.music === music) stopMusic(session); });
+  session.player.once(AudioPlayerStatus.Idle, () => {
+    console.log(`music ended: ${err.trim().slice(-200)}`);
+    if (session.music === music) stopMusic(session);
+  });
 }
 
 async function play(interaction) {
