@@ -1,4 +1,5 @@
 import asyncio
+import audioop
 import io
 import os
 import tempfile
@@ -32,6 +33,7 @@ LLM_MODELS = [m for m in [
     "llama-3.1-8b-instant",
     "openai/gpt-oss-20b",
 ] if m]
+HALLUCINATIONS = ("ترجمة نانسي", "Amara.org", "اشتركوا في القناة", "شكرا للمشاهدة")
 SILENCE_GAP = 1.0     # ثواني صمت تعني خلصت جملتك
 MIN_SECONDS = 0.6     # أقل مدة كلام تنقبل
 SAMPLE_RATE = 48000   # ديسكورد: 48kHz ستيريو 16-bit
@@ -167,8 +169,13 @@ async def post(session: Session, text: str):
 async def handle_utterance(session: Session, pcm: bytes):
     session.busy = True
     try:
+        rms = audioop.rms(pcm, 2)
+        print(f"مقطع صوتي: {len(pcm) / (SAMPLE_RATE * 4):.1f}s rms={rms}")
+        if rms < 150:
+            return  # صمت/ضجيج، تجنب هلوسة Whisper
         text = await asyncio.to_thread(transcribe, pcm)
-        if len(text) < 2:
+        if len(text) < 2 or any(h in text for h in HALLUCINATIONS):
+            print(f"تجاهلت نص مشكوك فيه: {text!r}")
             return
         print(f"سمعت: {text}")
         try:
@@ -201,17 +208,30 @@ def enable_dave_decrypt(vc):
     orig = decryptor.decrypt_rtp
     conn = vc._connection
 
+    stats = {"ok": 0, "unknown": 0, "fail": 0, "plain": 0}
+
+    def report(kind, err=None):
+        stats[kind] += 1
+        n = sum(stats.values())
+        if n == 1 or n % 500 == 0 or (kind == "fail" and stats["fail"] <= 3):
+            print(f"DAVE stats: {stats} {err!r}" if err else f"DAVE stats: {stats}")
+
     def decrypt_rtp(packet):
         data = orig(packet)
         session = getattr(conn, "dave_session", None)
         if not session or not conn.dave_protocol_version:
+            report("plain")
             return data
         uid = vc._ssrc_to_id.get(packet.ssrc)
         if uid is None or not session.ready:
+            report("unknown")
             return OPUS_SILENCE
         try:
-            return bytes(session.decrypt(uid, davey.MediaType.audio, data))
-        except Exception:
+            out = bytes(session.decrypt(uid, davey.MediaType.audio, data))
+            report("ok")
+            return out
+        except Exception as e:
+            report("fail", e)
             return OPUS_SILENCE
 
     decryptor.decrypt_rtp = decrypt_rtp
