@@ -46,7 +46,8 @@ const SYSTEM_PROMPT =
   "خلي ردودك قصيرة جداً (جملة أو جملتين) لأنها تنقرا بالصوت. " +
   "لا تستخدم إيموجي ولا رموز ولا قوائم ولا markdown. " +
   "ترد على كل شخص باسمه وتتعامل وياه حسب اللي تعرفه عنه. " +
-  "إذا ذكر الشخص معلومة ثابتة عن نفسه (اسمه، شغله، هواياته، شنو يحب) أضف بآخر ردك سطر بهذا الشكل بالضبط: [[حفظ: المعلومة]] وبدون ما تقراه بالرد. " +
+  "لديك ذاكرة ذكية تتعلم منها تلقائياً: تستخرج معلومات ثابتة (العمر، المدينة، العمل، الهوايات)، تفضيلات (يحب/ما يحب)، وحقائق من المحادثة. " +
+  "إذا ذكر الشخص معلومة ثابتة مهمة وأردت تأكيد حفظها، أضف بآخر ردك سطر بهذا الشكل بالضبط: [[حفظ: المعلومة]] وبدون ما تقراه بالرد. " +
   "إذا ناداك المتكلم أو طلب منك إنك أنت تنزل أو تطلع أو تغادر الروم الصوتي، ودّعه بجملة قصيرة وأضف بآخر ردك: [[خروج]] بدون ما تقراها (أما إذا هو يودعك لأنه هو طالع فلا تضيفها).";
 
 // على Railway نستخدم مسار الـ volume تلقائياً حتى تبقى الذاكرة بعد كل نشر
@@ -58,16 +59,47 @@ const USE_MEMBER_INTENT = process.env.GUILD_MEMBERS_INTENT === "1";
 const YT_RE = /^https?:\/\/(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\/\S+$/i;
 let people = {};
 try { people = JSON.parse(fs.readFileSync(DATA_FILE, "utf8")); } catch {}
+
+function emptyPerson(userId) {
+  return {
+    name: userId,
+    profile: {},           // الاسم، العمر، المدينة، العمل، الهوايات، اللهجة
+    preferences: {         // تفضيلات
+      likes: [],           // مواضيع/أشياء يحبها
+      dislikes: [],        // مواضيع/أشياء لا يحبها
+      activeHours: []      // ساعات النشاط المعتادة
+    },
+    facts: [],             // حقائق مستخرجة تلقائياً (أحدث أولاً)
+    conversationSummary: "", // ملخص دوري للمحادثات الطويلة
+    talks: 0,              // عدد مرات الكلام
+    lastSeen: Date.now()   // آخر تفاعل
+  };
+}
+
+function migratePerson(p) {
+  // هجرة من التنسيق القديم (notes[]) إلى الجديد
+  if (p.notes && !p.facts) {
+    p.facts = (p.notes || []).map(n => ({ text: n, source: "explicit", time: Date.now() }));
+    delete p.notes;
+  }
+  p.profile = p.profile || {};
+  p.preferences = p.preferences || { likes: [], dislikes: [], activeHours: [] };
+  p.conversationSummary = p.conversationSummary || "";
+  p.lastSeen = p.lastSeen || Date.now();
+  return p;
+}
+
 function savePeople() {
   try {
     fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
     fs.writeFileSync(DATA_FILE, JSON.stringify(people, null, 1));
   } catch (e) { console.log(`save people failed: ${e.message}`); }
 }
+
 async function getPerson(session, userId) {
-  let p = people[userId] || (people[userId] = { name: userId, notes: [], talks: 0 });
-  // الكاش يكفي لأن GuildVoiceStates يخزّن أعضاء الروم الصوتي.
-  // fetch يحتاج GuildMembers intent، فنحاوله فقط إذا مفعّل.
+  let p = people[userId] || (people[userId] = emptyPerson(userId));
+  p = migratePerson(p);
+  // تحديث الاسم من الكاش
   const cached = session.guild.members.cache.get(userId);
   if (cached) p.name = cached.displayName;
   else if (USE_MEMBER_INTENT) {
@@ -76,6 +108,7 @@ async function getPerson(session, userId) {
       p.name = m.displayName;
     } catch {}
   }
+  p.lastSeen = Date.now();
   return p;
 }
 function roomNames(session) {
@@ -330,22 +363,155 @@ async function transcribe(pcm) {
   throw lastErr || new Error("فشل التحويل الصوتي");
 }
 
+// بناء السياق الغني للـ LLM من الذاكرة الجديدة
+function buildContext(person, others) {
+  const parts = [`\n\nالمتكلم الحين: ${person.name}.`];
+  
+  // البروفايل (معلومات ثابتة)
+  const profileBits = [];
+  if (person.profile.age) profileBits.push(`العمر: ${person.profile.age}`);
+  if (person.profile.city) profileBits.push(`المدينة: ${person.profile.city}`);
+  if (person.profile.job) profileBits.push(`العمل/الدراسة: ${person.profile.job}`);
+  if (person.profile.hobbies?.length) profileBits.push(`الهوايات: ${person.profile.hobbies.join("، ")}`);
+  if (person.profile.dialect) profileBits.push(`اللهجة المفضلة: ${person.profile.dialect}`);
+  if (profileBits.length) parts.push(`\nمعلومات ثابتة عنه: ${profileBits.join("؛ ")}.`);
+  
+  // التفضيلات
+  const prefBits = [];
+  if (person.preferences.likes?.length) prefBits.push(`يحب: ${person.preferences.likes.join("، ")}`);
+  if (person.preferences.dislikes?.length) prefBits.push(`ما يحب: ${person.preferences.dislikes.join("، ")}`);
+  if (prefBits.length) parts.push(`\nتفضيلاته: ${prefBits.join("؛ ")}.`);
+  
+  // الحقائق المستخرجة (أحدث 10)
+  const recentFacts = (person.facts || []).slice(0, 10).map(f => f.text);
+  if (recentFacts.length) parts.push(`\nحقائق تعرفها عنه: ${recentFacts.join("؛ ")}.`);
+  
+  // ملخص المحادثات السابقة
+  if (person.conversationSummary) parts.push(`\nملخص محادثات سابقة: ${person.conversationSummary}.`);
+  
+  // الموجودين بالروم
+  if (others.length) parts.push(`\nالموجودين بالروم: ${others.join("، ")}.`);
+  
+  if (parts.length === 1) parts.push(" ما تعرف عنه شي بعد.");
+  
+  return parts.join("");
+}
+
+// استخراج حقائق ذكي من المحادثة (يُستدعى دورياً)
+async function extractFacts(session, person, newUserText, newBotReply) {
+  person.talks = (person.talks || 0) + 1;
+  if (person.talks % 5 !== 0) return;
+  
+  const historyText = session.history
+    .slice(-10)
+    .map(m => `${m.role === "user" ? person.name : "البوت"}: ${m.content}`)
+    .join("\n");
+  
+  const extractPrompt = `استخرج من المحادثة التالية معلومات ثابتة أو تفضيلات عن "${person.name}".
+أرجع JSON فقط بهذا الشكل:
+{
+  "profile": {"age": "", "city": "", "job": "", "hobbies": [], "dialect": ""},
+  "preferences": {"likes": [], "dislikes": []},
+  "facts": ["حقيقة 1", "حقيقة 2"]
+}
+املأ فقط ما تتأكد منه من المحادثة. إذا لا يوجد شي جديد أرجع حقول فاضية.
+
+محادثة:
+${historyText}`;
+  
+  try {
+    for (const model of [...new Set(LLM_MODELS)]) {
+      if ((llmCooldownUntil.get(model) || 0) > Date.now()) continue;
+      try {
+        const resp = await geminiGenerate(model, {
+          contents: [{ role: "user", parts: [{ text: extractPrompt }] }],
+          generationConfig: { temperature: 0.2, maxOutputTokens: 512 },
+        });
+        const txt = geminiText(resp).trim();
+        const json = JSON.parse(txt);
+        
+        if (json.profile) {
+          for (const [k, v] of Object.entries(json.profile)) {
+            if (v && !person.profile[k]) person.profile[k] = v;
+          }
+        }
+        if (json.preferences) {
+          for (const like of json.preferences.likes || []) {
+            if (like && !person.preferences.likes.includes(like)) person.preferences.likes.push(like);
+          }
+          for (const dislike of json.preferences.dislikes || []) {
+            if (dislike && !person.preferences.dislikes.includes(dislike)) person.preferences.dislikes.push(dislike);
+          }
+          person.preferences.likes = person.preferences.likes.slice(-20);
+          person.preferences.dislikes = person.preferences.dislikes.slice(-20);
+        }
+        for (const fact of json.facts || []) {
+          const exists = person.facts.some(f => f.text === fact);
+          if (!exists && fact) person.facts.unshift({ text: fact, source: "auto", time: Date.now() });
+        }
+        person.facts = person.facts.slice(0, 50);
+        
+        console.log(`extracted facts for ${person.name}:`, json);
+        break;
+      } catch (e) {
+        if (e.status === 429 || e.status >= 500 || !e.status) continue;
+        throw e;
+      }
+    }
+  } catch (e) {
+    console.log(`fact extraction failed: ${e.message}`);
+  }
+}
+
+// تحديث ملخص المحادثات (كل 20 رسالة)
+async function updateConversationSummary(session, person) {
+  if ((person.talks || 0) % 20 !== 0) return;
+  if (session.history.length < 6) return;
+  
+  const historyText = session.history
+    .slice(-20)
+    .map(m => `${m.role === "user" ? person.name : "البوت"}: ${m.content}`)
+    .join("\n");
+  
+  const summaryPrompt = `لخص المحادثة التالية بـ 2-3 جمل قصيرة باللهجة العراقية، ركز على المواضيع الرئيسية وشخصية المتكلم:
+${historyText}`;
+  
+  try {
+    for (const model of [...new Set(LLM_MODELS)]) {
+      if ((llmCooldownUntil.get(model) || 0) > Date.now()) continue;
+      try {
+        const resp = await geminiGenerate(model, {
+          contents: [{ role: "user", parts: [{ text: summaryPrompt }] }],
+          generationConfig: { temperature: 0.3, maxOutputTokens: 200 },
+        });
+        const summary = geminiText(resp).trim();
+        if (summary) person.conversationSummary = summary;
+        console.log(`updated summary for ${person.name}: ${summary}`);
+        break;
+      } catch (e) {
+        if (e.status === 429 || e.status >= 500 || !e.status) continue;
+        throw e;
+      }
+    }
+  } catch (e) {
+    console.log(`summary update failed: ${e.message}`);
+  }
+}
+
 async function think(session, text, person) {
   const others = roomNames(session);
-  const ctx = `\n\nالمتكلم الحين: ${person.name}.` +
-    (person.notes.length ? ` شتعرف عنه: ${person.notes.join("؛ ")}.` : " ما تعرف عنه شي بعد.") +
-    (others.length ? ` الموجودين بالروم: ${others.join("، ")}.` : "");
+  const ctx = buildContext(person, others);
+  
   session.history.push({ role: "user", content: `${person.name}: ${text}` });
   session.history = session.history.slice(-10);
   let reply = "";
   for (const model of [...new Set(LLM_MODELS)]) {
-    if ((llmCooldownUntil.get(model) || 0) > Date.now()) continue; // الموديل بفترة تهدئة
+    if ((llmCooldownUntil.get(model) || 0) > Date.now()) continue;
     try {
       const contents = session.history.map((m) => ({
         role: m.role === "assistant" ? "model" : "user",
         parts: [{ text: m.content }],
       }));
-      // لو قصّينا التاريخ على 10 رسائل ممكن يبدأ برسالة model؛ نخلي البداية user
       while (contents.length && contents[0].role === "model") contents.shift();
       const resp = await geminiGenerate(model, {
         systemInstruction: { parts: [{ text: SYSTEM_PROMPT + ctx }] },
@@ -364,7 +530,7 @@ async function think(session, text, person) {
         } else {
           console.log(`model ${model} failing (${e.status || e.message}), trying next`);
         }
-        continue; // حد مؤقت: نجرب اللي بعده بدون ما نحذف الموديل
+        continue;
       }
       if (e.status === 404 || e.status === 403) {
         console.log(`model ${model} unavailable: ${e.message}`);
@@ -384,19 +550,30 @@ async function think(session, text, person) {
     if (waits.length) throw new Error(`الموديلات وصلت حد الاستخدام مؤقتاً، جرب بعد ${formatWait(Math.min(...waits))}`);
     throw new Error("الموديلات ما رجعت أي رد (أو غير متاحة بحساب Gemini)");
   }
+  
+  // دعم الوسم القديم [[حفظ: ...]] للتوافق - يخزن في facts
   for (const m of reply.matchAll(/\[\[\s*حفظ\s*:\s*([^\]]+)\]\]/g)) {
     const note = m[1].trim();
-    if (note && !person.notes.includes(note)) person.notes.push(note);
-    person.notes = person.notes.slice(-15);
+    if (note) {
+      const exists = person.facts.some(f => f.text === note);
+      if (!exists) person.facts.unshift({ text: note, source: "explicit", time: Date.now() });
+    }
   }
+  person.facts = person.facts.slice(0, 50);
+  
   const leave = /\[\[\s*خروج\s*\]\]/.test(reply);
   reply = reply.replace(/\[\[[^\]]*\]\]/g, "").trim();
-  // الرد ممكن يطلع فاضي لو الموديل رجّع بس وسوم [[حفظ]]/[[خروج]]؛ ما نبعث نص فاضي للـ TTS
   if (!reply) {
     reply = leave ? `تدلل ${person.name}، بالسلامة!` : `سمعتك ${person.name}، بس ما طلع عندي رد هالمرة.`;
   }
-  savePeople();
+  
   session.history.push({ role: "assistant", content: reply });
+  
+  // استخراج حقائق ذكي + تحديث ملخص (في الخلفية، ما ننتظر)
+  extractFacts(session, person, text, reply).catch(e => console.log(`bg extract error: ${e.message}`));
+  updateConversationSummary(session, person).catch(e => console.log(`bg summary error: ${e.message}`));
+  
+  savePeople();
   return { reply, leave };
 }
 
@@ -473,7 +650,59 @@ async function handleUtterance(session, pcm, userId) {
       catch (e) { await post(session, `⚠️ ما كدرت أشغل: ${shortError(e)}`); }
       return;
     }
-    if (session.music) return; // أثناء الأغنية: فقط أوامر شغل/وكف/انزل
+    // أوامر صوتية للذاكرة
+    const MEMORY_INFO_RE = /(?:شنو|شسم|شلون|وين)\s+(?:تعرف|تحفظ|عندك)\s+(?:عني|علي|معلوماتي|ذاكرتي)/i;
+    const MEMORY_CLEAR_RE = /(?:امسح|احذف|نظف|صفّر|صفر)\s+(?:ذاكرتي|معلوماتي|تحفظ عني|تعرف عني)/i;
+    const MEMORY_SUMMARY_RE = /(?:ملخص|خلاصة)\s+(?:محادثات|كلام|حوار)/i;
+    
+    if (MEMORY_INFO_RE.test(text)) {
+      const facts = person.facts?.slice(0, 10).map(f => f.text) || [];
+      const profile = person.profile || {};
+      const prefs = person.preferences || { likes: [], dislikes: [] };
+      const summary = person.conversationSummary || "";
+      
+      let reply = `شنو أعرف عنك يا ${person.name}:\n`;
+      if (Object.keys(profile).length) {
+        reply += `\n📋 بروفايلك:`;
+        if (profile.age) reply += `\n• العمر: ${profile.age}`;
+        if (profile.city) reply += `\n• المدينة: ${profile.city}`;
+        if (profile.job) reply += `\n• الشغل/الدراسة: ${profile.job}`;
+        if (profile.hobbies?.length) reply += `\n• الهوايات: ${profile.hobbies.join("، ")}`;
+        if (profile.dialect) reply += `\n• اللهجة: ${profile.dialect}`;
+      }
+      if (prefs.likes?.length) reply += `\n\n❤️ تحب: ${prefs.likes.join("، ")}`;
+      if (prefs.dislikes?.length) reply += `\n\n💔 ما تحب: ${prefs.dislikes.join("، ")}`;
+      if (facts.length) reply += `\n\n🧠 حقائق (${facts.length}): ${facts.join("؛ ")}`;
+      if (summary) reply += `\n\n📝 ملخص محادثات: ${summary}`;
+      if (!Object.keys(profile).length && !prefs.likes?.length && !facts.length && !summary) {
+        reply = `ما أعرف عنك شي بعد يا ${person.name}، احچي وأنا أتعلم!`;
+      }
+      await post(session, `🎤 ${person.name}: ${text}\n🤖 ${reply}`);
+      if (session.active) await speak(session, reply);
+      return;
+    }
+    
+    if (MEMORY_CLEAR_RE.test(text)) {
+      // امسح الذاكرة ما عدا الاسم
+      const oldName = person.name;
+      people[userId] = emptyPerson(userId);
+      people[userId].name = oldName;
+      savePeople();
+      const reply = `تمسحت ذاكرتك يا ${person.name}، صرت كأني أشوفك أول مرة!`;
+      await post(session, `🎤 ${person.name}: ${text}\n🤖 ${reply}`);
+      if (session.active) await speak(session, reply);
+      return;
+    }
+    
+    if (MEMORY_SUMMARY_RE.test(text)) {
+      const summary = person.conversationSummary || "ماكو ملخص بعد، نحتاج محادثات أكثر.";
+      const reply = `ملخص محادثاتنا: ${summary}`;
+      await post(session, `🎤 ${person.name}: ${text}\n🤖 ${reply}`);
+      if (session.active) await speak(session, reply);
+      return;
+    }
+    
+    if (session.music) return; // أثناء الأغنية: فقط أوامر شغل/وكف/انزل/ذاكرة
     let reply, leave = false;
     try { ({ reply, leave } = await think(session, text, person)); }
     catch (e) {
