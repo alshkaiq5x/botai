@@ -227,23 +227,29 @@ class VoiceSession:
     async def stats_loop(self):
         while True:
             await asyncio.sleep(5)
-            extra = ""
+            parts = [f"mic_packets={STATS['mic_packets']}", f"gemini_audio_chunks={STATS['gemini_audio']}"]
             try:
                 conn = getattr(self.vc, "_connection", None)
                 ds = getattr(conn, "dave_session", None)
-                extra += (
-                    f" dave_state(session={'yes' if ds else 'NO'},"
-                    f" proto={getattr(conn, 'dave_protocol_version', None)},"
-                    f" ready={getattr(ds, 'ready', None)})"
+                parts.append(
+                    "dave_state(session=%s, proto=%s, ready=%s, status=%s, epoch=%s, users=%s)"
+                    % (
+                        "yes" if ds else "NO",
+                        getattr(conn, "dave_protocol_version", None),
+                        getattr(ds, "ready", None),
+                        getattr(ds, "status", None),
+                        getattr(ds, "epoch", None),
+                        ds.get_user_ids() if ds else None,
+                    )
                 )
-            except Exception:
-                pass
+            except Exception as e:
+                parts.append(f"dave_state_error={e!r}")
             if voice_recv_dave:
                 try:
-                    extra = f" dave={voice_recv_dave.summary()}"
+                    parts.append(f"dave_counters={voice_recv_dave.summary()}")
                 except Exception:
                     pass
-            print(f"[stats] mic_packets={STATS['mic_packets']} gemini_audio_chunks={STATS['gemini_audio']}{extra}")
+            print("[stats] " + " ".join(parts))
 
     async def send_loop(self, session):
         last_audio = 0.0
