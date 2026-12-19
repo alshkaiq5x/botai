@@ -1,6 +1,6 @@
 discord.py[voice]>=2.7.1
 discord-ext-voice-recv>=0.5.2a179
-davey>=0.2.0
+davey>=0.1.6,<0.2
 google-genai>=1.0.0
 numpy
 voice-recv-dave @ git+https://github.com/omarthailand2231/voice-recv-dave
