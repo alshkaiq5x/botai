@@ -589,8 +589,8 @@ async function speak(session, text) {
 }
 
 async function post(session, text) {
-  try { await session.channel?.send(text.slice(0, 1900)); }
-  catch (e) { console.log(`text post failed: ${e.message}`); }
+  // معطل: لا ترسل نصوص للقناة ( chỉ صوتي)
+  console.log(`[text disabled] ${text.slice(0, 100)}`);
 }
 
 async function handleUtterance(session, pcm, userId) {
