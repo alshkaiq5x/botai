@@ -236,6 +236,7 @@ class VoiceSession:
         self.player = PlaybackSource()
         self.model_idx = 0
         self.connected_ok = False
+        self.greeted = False
 
     async def run(self):
         try:
@@ -246,22 +247,34 @@ class VoiceSession:
             print("!!! VoiceSession crashed:")
             traceback.print_exc()
 
-    def _ensure_dave_ready(self):
+    def _ensure_dave_ready(self) -> bool:
         conn = getattr(self.vc, "_connection", None)
         ds = getattr(conn, "dave_session", None)
-        if ds is not None and not getattr(ds, "ready", True) and getattr(ds, "epoch", 0) >= 1:
-            if hasattr(ds, "prepare_transition") and hasattr(ds, "execute_transition"):
-                proto = getattr(conn, "dave_protocol_version", None) or 1
-                try:
-                    ds.prepare_transition(0, proto)
-                    ds.execute_transition(0)
-                    print(f"[dave-patch] forced initial transition -> ready={ds.ready}")
-                except Exception as e:
-                    print(f"[dave-patch] forced transition err: {e!r}")
+        if ds is None:
+            return True
+        if getattr(ds, "ready", False):
+            return True
+        epoch = getattr(ds, "epoch", None) or 0
+        if epoch >= 1 and hasattr(ds, "prepare_transition") and hasattr(ds, "execute_transition"):
+            proto = getattr(conn, "dave_protocol_version", None) or 1
+            try:
+                ds.prepare_transition(0, proto)
+                ds.execute_transition(0)
+                print(f"[dave-patch] forced initial transition -> ready={ds.ready}")
+            except Exception as e:
+                print(f"[dave-patch] forced transition err: {e!r}")
+        return bool(getattr(ds, "ready", False))
+
+    async def _wait_dave_ready(self, timeout: float = 3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and self.vc.is_connected():
+            if self._ensure_dave_ready():
+                return
+            await asyncio.sleep(0.1)
 
     async def _run(self):
         loop = asyncio.get_running_loop()
-        self._ensure_dave_ready()
+        await self._wait_dave_ready(3.0)
         print("[1] starting session, connected =", self.vc.is_connected())
         print("[2] playback will start when Gemini speaks")
         sink = GeminiSink(loop, self.queue, self.owner_id)
@@ -277,9 +290,11 @@ class VoiceSession:
                 async with CLIENTS[version].aio.live.connect(model=model, config=LIVE_CONFIG) as session:
                     self.connected_ok = True
                     print(f"[5] Gemini Live session started with {model} ({version})")
-                    await session.send_realtime_input(
-                        text="رحب بالمستخدم بجملة قصيرة بلهجة عراقية وكله انك جاهز."
-                    )
+                    if not self.greeted:
+                        self.greeted = True
+                        await session.send_realtime_input(
+                            text="رحب بالمستخدم بجملة قصيرة بلهجة عراقية وكله انك جاهز."
+                        )
                     async with asyncio.TaskGroup() as tg:
                         tg.create_task(self.stats_loop())
                         tg.create_task(self.send_loop(session))
@@ -365,7 +380,7 @@ class VoiceSession:
                         if part.inline_data and part.inline_data.data:
                             STATS["gemini_audio"] += 1
                             self.player.push(part.inline_data.data)
-                            if not self.vc.is_playing():
+                            if not self.vc.is_playing() and self._ensure_dave_ready():
                                 try:
                                     self.vc.play(self.player)
                                 except Exception as e:
