@@ -501,14 +501,22 @@ class GeminiSink(voice_recv.AudioSink):
 
 
 class VoiceSession:
-    def __init__(self, vc: voice_recv.VoiceRecvClient, owner_id: int):
+    def __init__(self, vc: voice_recv.VoiceRecvClient, owner_id: int, text_channel=None):
         self.vc = vc
         self.owner_id = owner_id
+        self.text_channel = text_channel
         self.queue: asyncio.Queue = asyncio.Queue()
+        self.announcements: asyncio.Queue[str] = asyncio.Queue()
         self.player = PlaybackSource()
         self.model_idx = 0
         self.connected_ok = False
+        self.use_search = True
         self.greeted = False
+        self.voice_name: str = VOICE
+        self.style_key: str = "عراقي"
+        self.admin_only_leave: bool = ADMIN_ONLY_LEAVE
+        self.scores: dict[str, int] = {}
+        self.active_timers: list[asyncio.Task] = []
         self.convo_open: bool = False
         self.active_users: dict[int, str] = {}
         self.turn_woke: bool = False
@@ -522,6 +530,8 @@ class VoiceSession:
         self.last_activity: float = 0.0
         self.leave_requested: bool = False
         self.leave_requested_at: float = 0.0
+        self.close_requested: bool = False
+        self.reconnect_requested: bool = False
 
     def _play_audio(self, pcm24k: bytes):
         self.player.push(pcm24k)
@@ -531,11 +541,96 @@ class VoiceSession:
             except Exception as e:
                 print("play error:", repr(e))
 
-    def request_leave(self, reason: str):
+    def _is_authorized_to_leave(self, uid: int | None) -> bool:
+        if not self.admin_only_leave:
+            return True
+        if uid is None:
+            return False
+        if uid == self.owner_id:
+            return True
+        guild = getattr(self.vc, "guild", None)
+        member = guild.get_member(uid) if guild else None
+        if member is not None:
+            perms = member.guild_permissions
+            if perms.administrator or perms.move_members or perms.manage_channels:
+                return True
+        return False
+
+    def request_leave(self, reason: str, caller_uid: int | None = None) -> bool:
+        if caller_uid is None:
+            caller_uid, _ = self._pick_caller()
+        if not self._is_authorized_to_leave(caller_uid):
+            print(f"[حماية] تم رفض طلب مغادرة من غير مشرف (uid={caller_uid})")
+            return False
         if not self.leave_requested:
             self.leave_requested = True
             self.leave_requested_at = time.monotonic()
             print(f"[مغادرة] سيتم الخروج من الروم [{reason}]")
+        return True
+
+    def request_close_convo(self, reason: str):
+        print(f"[محادثة] إغلاق فوري [{reason}]")
+        self.player.clear()
+        self.pending_audio.clear()
+        self._play_audio(CLOSE_BEEP)
+        self.convo_open = False
+        self.active_users.clear()
+        self.turn_woke = False
+        self.close_requested = True
+
+    def request_config_reload(self, voice: str | None = None, style: str | None = None) -> dict:
+        changed = {}
+        if voice:
+            matched = next((v for v in AVAILABLE_VOICES if v.lower() == voice.strip().lower()), None)
+            if matched:
+                self.voice_name = matched
+                changed["voice"] = matched
+        if style:
+            st = style.strip()
+            if st in VOICE_STYLES:
+                self.style_key = st
+                changed["style"] = st
+        if changed:
+            self.reconnect_requested = True
+            print(f"[إعدادات] تم التغيير: {changed}")
+        return {"changed": changed, "current_voice": self.voice_name, "current_style": self.style_key}
+
+    async def _send_text_chat(self, text: str) -> bool:
+        targets = [getattr(self.vc, "channel", None), self.text_channel]
+        for ch in targets:
+            if ch is not None and hasattr(ch, "send"):
+                try:
+                    await ch.send(text[:1950])
+                    return True
+                except Exception:
+                    continue
+        return False
+
+    def _start_timer(self, seconds: int, label: str = ""):
+        seconds = max(3, min(int(seconds), 7200))
+        lbl = (label or "المؤقت").strip()
+
+        async def _timer_job():
+            try:
+                await asyncio.sleep(seconds)
+                if not self.vc.is_connected():
+                    return
+                print(f"[مؤقت] انتهى المؤقت: {lbl} ({seconds}ث)")
+                self._play_audio(TIMER_BEEP)
+                await self.announcements.put(f"انتهى المؤقت ({lbl}) الآن! بلّغ الموجودين بالروم بجملة عراقية قصيرة وواضحة.")
+                await self._send_text_chat(f"⏰ انتهى المؤقت: **{lbl}**")
+            except asyncio.CancelledError:
+                pass
+
+        task = asyncio.create_task(_timer_job())
+        self.active_timers.append(task)
+        return seconds, lbl
+
+    def _cancel_timers(self):
+        for t in self.active_timers:
+            if not t.done():
+                t.cancel()
+        self.active_timers.clear()
 
     def note_speaker(self, user, energy: float = 200.0):
         now = time.monotonic()
@@ -594,6 +689,7 @@ class VoiceSession:
         if not self.convo_open:
             self.convo_open = True
             print(f"[محادثة] فتحت محادثة مع {name or '?'} ({uid}) [{reason}]")
+            self._play_audio(WAKE_BEEP)
         self._flush_pending()
 
     async def run(self):
@@ -648,11 +744,18 @@ class VoiceSession:
     def _room_context_text(self) -> str:
         info = self.get_room_info_dict()
         names = "، ".join(info["members"]) if info["members"] else "لا يوجد أحد حالياً"
-        return (
+        ctx = (
             f"معلومات الروم الصوتي الحالي: السيرفر ({info['server_name']})، "
             f"الروم الصوتي ({info['channel_name']})، "
             f"الأشخاص الصاعدين بالروم ({info['members_count']}): {names}."
         )
+        guild = getattr(self.vc, "guild", None)
+        if guild:
+            mem = get_guild_memories(guild.id)
+            if mem:
+                mem_lines = "; ".join(f"{k}: {', '.join(v)}" for k, v in list(mem.items())[:15])
+                ctx += f"\nذاكرة السيرفر عن الأشخاص: {mem_lines}."
+        return ctx
 
     async def _run(self):
         loop = asyncio.get_running_loop()
@@ -670,8 +773,16 @@ class VoiceSession:
             should_leave = False
             try:
                 version, model = COMBOS[self.model_idx % len(COMBOS)]
-                print(f"[4] connecting to Gemini Live, model={model}, api={version}")
-                live_cfg = build_live_config(self._room_context_text())
+                print(
+                    f"[4] connecting to Gemini Live, model={model}, api={version}, "
+                    f"voice={self.voice_name}, style={self.style_key}, search={self.use_search}"
+                )
+                live_cfg = build_live_config(
+                    self._room_context_text(),
+                    voice_name=self.voice_name,
+                    style_key=self.style_key,
+                    use_search=self.use_search,
+                )
                 async with CLIENTS[version].aio.live.connect(model=model, config=live_cfg) as session:
                     self.connected_ok = True
                     print(f"[5] Gemini Live session started with {model} ({version})")
@@ -687,12 +798,15 @@ class VoiceSession:
                     async with asyncio.TaskGroup() as tg:
                         tg.create_task(self.stats_loop())
                         tg.create_task(self.convo_watchdog())
+                        tg.create_task(self.announcement_loop(session))
                         tg.create_task(self.send_loop(session))
                         tg.create_task(self.recv_loop(session))
             except* asyncio.CancelledError:
+                self._cancel_timers()
                 raise
             except* _LeaveRoom:
                 print("[مغادرة] جاري الخروج من الروم الصوتي...")
+                self._cancel_timers()
                 self.player.clear()
                 try:
                     if self.vc.is_connected():
@@ -702,8 +816,14 @@ class VoiceSession:
                 guild = getattr(self.vc, "guild", None)
                 if guild:
                     bot.sessions.pop(guild.id, None)
+                    bot.session_objs.pop(guild.id, None)
                 should_leave = True
+            except* _ReconnectConfig:
+                self.reconnect_requested = False
+                self.pending_audio.clear()
+                self.player.clear()
             except* _ConvoClosed:
+                self.close_requested = False
                 self.turn_woke = False
                 self.pending_audio.clear()
                 self.recent_input_text = ""
@@ -713,13 +833,27 @@ class VoiceSession:
             except* Exception as eg:  # الجلسة تنتهي كل كم دقيقة، نعيد الاتصال
                 print("Live session ended:", repr(eg)[:300])
                 if not self.connected_ok:
-                    self.model_idx += 1  # جرب الموديل التالي
-                    print("-> trying next model/api version")
+                    if self.use_search:
+                        self.use_search = False
+                        print("-> retrying without google_search tool")
+                    else:
+                        self.model_idx += 1  # جرب الموديل التالي
+                        print("-> trying next model/api version")
                 self.player.clear()
                 await asyncio.sleep(1)
             if should_leave:
                 return
+        self._cancel_timers()
         print("[6] voice client disconnected, session loop ended")
+
+    async def announcement_loop(self, session):
+        while True:
+            msg = await self.announcements.get()
+            self.allow_greeting_audio = True
+            try:
+                await session.send_realtime_input(text=msg)
+            except Exception as e:
+                print("announcement err:", repr(e))
 
     async def convo_watchdog(self):
         while True:
@@ -730,6 +864,10 @@ class VoiceSession:
                 if elapsed >= 4.0 or (elapsed >= 1.2 and not self.vc.is_playing()):
                     raise _LeaveRoom()
                 continue
+            if self.reconnect_requested and not self.vc.is_playing():
+                raise _ReconnectConfig()
+            if self.close_requested:
+                raise _ConvoClosed()
             if not WAKE_WORD or not self.convo_open:
                 continue
             if self.vc.is_playing():
@@ -740,6 +878,7 @@ class VoiceSession:
                     f"[محادثة] أغلقت المحادثة ({list(self.active_users.values())}) "
                     f"بسبب السكوت ({CONVO_TIMEOUT:.0f}ث) -> رجعت لوضع الانتظار"
                 )
+                self._play_audio(CLOSE_BEEP)
                 self.convo_open = False
                 self.active_users.clear()
                 self.last_speaker_id = None
@@ -799,34 +938,112 @@ class VoiceSession:
                     await session.send_realtime_input(audio_stream_end=True)
                     ended = True
 
+    async def _handle_tool_call(self, fc) -> dict:
+        args = dict(getattr(fc, "args", None) or {})
+        name = fc.name
+        guild = getattr(self.vc, "guild", None)
+        caller_uid, caller_name = self._pick_caller()
+
+        if name == "leave_voice_channel":
+            if not WAKE_WORD or self.convo_open or _matches_wake(self.recent_input_text):
+                if self.request_leave(f"tool:{fc.id}", caller_uid):
+                    return {"status": "leaving", "instruction": "ودّع المستخدم بجملة عراقية قصيرة جداً."}
+                return {"status": "denied", "instruction": "اعتذر بلطف وگول إن بس المشرف أو اللي دخّلك يگدر يطلعك من الروم."}
+            return {"status": "ignored", "instruction": "لا تغادر ولا تتكلم لأن المستخدم لم ينادك."}
+
+        if name == "get_room_info":
+            info = self.get_room_info_dict()
+            print("[أداة get_room_info]", info)
+            return info
+
+        if name == "close_conversation":
+            self.request_close_convo("tool")
+            return {"status": "closed"}
+
+        if name == "move_to_channel":
+            target_q = _norm_ar(str(args.get("channel_name", "")).strip())
+            if not guild or not target_q:
+                return {"status": "error", "reason": "اسم الروم غير واضح"}
+            if not self._is_authorized_to_leave(caller_uid):
+                return {"status": "denied", "reason": "فقط المشرف أو اللي دخّلك يگدر ينقلك لروم ثاني"}
+            vchs = list(guild.voice_channels)
+            match = next((c for c in vchs if target_q in _norm_ar(c.name) or _norm_ar(c.name) in target_q), None)
+            if not match:
+                return {"status": "not_found", "available": [c.name for c in vchs[:15]]}
+            try:
+                await self.vc.move_to(match)
+                print(f"[نقل] تم الانتقال إلى روم: {match.name}")
+                return {"status": "moved", "channel": match.name}
+            except Exception as e:
+                return {"status": "error", "reason": repr(e)}
+
+        if name == "send_chat_message":
+            msg = str(args.get("message", "")).strip()
+            if not msg:
+                return {"status": "error", "reason": "الرسالة فارغة"}
+            ok = await self._send_text_chat(msg)
+            print(f"[شات] sent={ok}: {msg[:80]}")
+            return {"status": "sent" if ok else "failed"}
+
+        if name == "remember_user":
+            if not guild:
+                return {"status": "error"}
+            uname = str(args.get("user_name", "")).strip() or caller_name or "مستخدم"
+            note = str(args.get("note", "")).strip()
+            notes = remember_fact(guild.id, uname, note)
+            print(f"[ذاكرة] حفظت عن {uname}: {note}")
+            return {"status": "saved", "user_name": uname, "notes": notes}
+
+        if name == "get_memories":
+            mem = get_guild_memories(guild.id) if guild else {}
+            return {"memories": mem}
+
+        if name == "set_timer":
+            secs = int(args.get("seconds", 60))
+            lbl = str(args.get("label", "المؤقت"))
+            secs, lbl = self._start_timer(secs, lbl)
+            print(f"[مؤقت] تم ضبط مؤقت: {lbl} لمدة {secs}ث")
+            return {"status": "started", "seconds": secs, "label": lbl}
+
+        if name == "update_game_score":
+            action = str(args.get("action", "show")).lower().strip()
+            if action == "reset":
+                self.scores.clear()
+                return {"status": "reset", "scores": {}}
+            if action == "add":
+                player = str(args.get("player_name", "")).strip() or caller_name or "لاعب"
+                pts = int(args.get("points", 1))
+                self.scores[player] = self.scores.get(player, 0) + pts
+                return {"status": "updated", "player": player, "score": self.scores[player], "scores": self.scores}
+            return {"scores": dict(sorted(self.scores.items(), key=lambda kv: kv[1], reverse=True))}
+
+        if name == "change_voice_or_style":
+            res = self.request_config_reload(
+                voice=args.get("voice"),
+                style=args.get("style"),
+            )
+            return res
+
+        return {"status": "unknown_tool"}
+
     async def recv_loop(self, session):
         while True:
             async for response in session.receive():
                 if response.tool_call and response.tool_call.function_calls:
                     for fc in response.tool_call.function_calls:
-                        resp_payload = None
-                        if fc.name == "leave_voice_channel":
-                            if not WAKE_WORD or self.convo_open or _matches_wake(self.recent_input_text):
-                                self.request_leave(f"tool:{fc.id}")
-                                resp_payload = {"status": "leaving", "instruction": "ودّع المستخدم بجملة عراقية قصيرة جداً."}
-                            else:
-                                resp_payload = {"status": "ignored", "instruction": "لا تغادر ولا تتكلم لأن المستخدم لم ينادك."}
-                        elif fc.name == "get_room_info":
-                            resp_payload = self.get_room_info_dict()
-                            print("[أداة get_room_info]", resp_payload)
-                        if resp_payload is not None:
-                            try:
-                                await session.send_tool_response(
-                                    function_responses=[
-                                        types.FunctionResponse(
-                                            id=fc.id,
-                                            name=fc.name,
-                                            response=resp_payload,
-                                        )
-                                    ]
-                                )
-                            except Exception as e:
-                                print("tool_response error:", repr(e))
+                        resp_payload = await self._handle_tool_call(fc)
+                        try:
+                            await session.send_tool_response(
+                                function_responses=[
+                                    types.FunctionResponse(
+                                        id=fc.id,
+                                        name=fc.name,
+                                        response=resp_payload,
+                                    )
+                                ]
+                            )
+                        except Exception as e:
+                            print("tool_response error:", repr(e))
                 sc = response.server_content
                 if not sc:
                     continue
@@ -837,6 +1054,9 @@ class VoiceSession:
                     woke = WAKE_WORD and _matches_wake(self.recent_input_text)
                     if woke:
                         self.open_convo("wake_word")
+                    if (self.convo_open or woke or not WAKE_WORD) and _matches_stop(self.recent_input_text):
+                        self.request_close_convo("voice_stop")
+                        continue
                     if (self.convo_open or woke or not WAKE_WORD) and _matches_leave(self.recent_input_text):
                         self.request_leave("voice_text")
                 if sc.output_transcription and sc.output_transcription.text:
@@ -874,6 +1094,7 @@ class Bot(discord.Client):
         super().__init__(intents=discord.Intents.default())
         self.tree = app_commands.CommandTree(self)
         self.sessions: dict[int, asyncio.Task] = {}
+        self.session_objs: dict[int, VoiceSession] = {}
 
     async def setup_hook(self):
         await self.tree.sync()
@@ -893,9 +1114,10 @@ async def join(interaction: discord.Interaction):
         return await interaction.response.send_message("انا موجود بروم هسه.", ephemeral=True)
     await interaction.response.defer()
     vc = await interaction.user.voice.channel.connect(cls=voice_recv.VoiceRecvClient)
-    session = VoiceSession(vc, interaction.user.id)
+    session = VoiceSession(vc, interaction.user.id, text_channel=interaction.channel)
+    bot.session_objs[interaction.guild.id] = session
     bot.sessions[interaction.guild.id] = asyncio.create_task(session.run())
-    await interaction.followup.send("هلا! احجي وياي 🎙️")
+    await interaction.followup.send("هلا! ناديني بـ **علشكا** وأنا أرد عليك 🎙️")
 
 
 @bot.tree.command(name="leave", description="اطلع من الروم الصوتي")
@@ -903,11 +1125,76 @@ async def leave(interaction: discord.Interaction):
     vc = interaction.guild.voice_client
     if not vc:
         return await interaction.response.send_message("ما موجود بأي روم.", ephemeral=True)
+    sess = bot.session_objs.get(interaction.guild.id)
+    if sess and not sess._is_authorized_to_leave(interaction.user.id):
+        return await interaction.response.send_message("فقط المشرف أو الشخص اللي دخّلني يگدر يطلعني.", ephemeral=True)
+    bot.session_objs.pop(interaction.guild.id, None)
     task = bot.sessions.pop(interaction.guild.id, None)
     if task:
         task.cancel()
     await vc.disconnect()
     await interaction.response.send_message("مع السلامة 👋")
+
+
+@bot.tree.command(name="voice", description="تغيير صوت علشكا مباشرة")
+@app_commands.choices(
+    name=[app_commands.Choice(name=v, value=v) for v in AVAILABLE_VOICES]
+)
+async def change_voice(interaction: discord.Interaction, name: app_commands.Choice[str]):
+    sess = bot.session_objs.get(interaction.guild.id)
+    if not sess:
+        return await interaction.response.send_message("البوت مو موجود بروم صوتي حالياً.", ephemeral=True)
+    sess.request_config_reload(voice=name.value)
+    await interaction.response.send_message(f"تم تغيير الصوت إلى **{name.value}** 🔊")
+
+
+@bot.tree.command(name="style", description="تغيير لهجة وأسلوب علشكا")
+@app_commands.choices(
+    mode=[app_commands.Choice(name=k, value=k) for k in VOICE_STYLES.keys()]
+)
+async def change_style(interaction: discord.Interaction, mode: app_commands.Choice[str]):
+    sess = bot.session_objs.get(interaction.guild.id)
+    if not sess:
+        return await interaction.response.send_message("البوت مو موجود بروم صوتي حالياً.", ephemeral=True)
+    sess.request_config_reload(style=mode.value)
+    await interaction.response.send_message(f"تم تغيير الأسلوب إلى **{mode.value}** 🎭")
+
+
+@bot.tree.command(name="protect", description="تفعيل أو إيقاف حماية المغادرة (فقط المشرفين أو اللي دخّله)")
+@app_commands.choices(
+    state=[
+        app_commands.Choice(name="تفعيل الحماية (المشرفين فقط)", value="on"),
+        app_commands.Choice(name="إيقاف الحماية (الكل يگدر يطلعه)", value="off"),
+    ]
+)
+async def protect(interaction: discord.Interaction, state: app_commands.Choice[str]):
+    sess = bot.session_objs.get(interaction.guild.id)
+    if not sess:
+        return await interaction.response.send_message("البوت مو موجود بروم صوتي حالياً.", ephemeral=True)
+    if not sess._is_authorized_to_leave(interaction.user.id):
+        return await interaction.response.send_message("هذا الأمر للمشرفين أو اللي دخّل البوت فقط.", ephemeral=True)
+    sess.admin_only_leave = state.value == "on"
+    msg = "تم **تفعيل** حماية المغادرة 🔒" if sess.admin_only_leave else "تم **إيقاف** حماية المغادرة 🔓"
+    await interaction.response.send_message(msg)
+
+
+@bot.tree.command(name="memory", description="عرض ذاكرة علشكا المحفوظة عن أعضاء السيرفر")
+async def show_memory(interaction: discord.Interaction):
+    mem = get_guild_memories(interaction.guild.id)
+    if not mem:
+        return await interaction.response.send_message("ماكو معلومات محفوظة بعد.", ephemeral=True)
+    lines = [f"• **{u}**: " + " | ".join(notes) for u, notes in list(mem.items())[:20]]
+    await interaction.response.send_message("🧠 **ذاكرة علشكا:**\n" + "\n".join(lines), ephemeral=True)
+
+
+@bot.tree.command(name="scores", description="عرض نقاط المسابقة الحالية بالروم")
+async def show_scores(interaction: discord.Interaction):
+    sess = bot.session_objs.get(interaction.guild.id)
+    if not sess or not sess.scores:
+        return await interaction.response.send_message("ماكو مسابقة أو نقاط حالياً.", ephemeral=True)
+    ranked = sorted(sess.scores.items(), key=lambda kv: kv[1], reverse=True)
+    lines = [f"{i}. **{p}**: {s} نقطة" for i, (p, s) in enumerate(ranked, 1)]
+    await interaction.response.send_message("🏆 **نتائج المسابقة:**\n" + "\n".join(lines))
 
 
 bot.run(TOKEN)
