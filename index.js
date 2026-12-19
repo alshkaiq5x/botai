@@ -51,37 +51,6 @@ const SPEAKER_FOCUS_HOLD_MS = 3_000;       // يمسك نفس المتحدث ل�
 const SPEAKER_FOCUS_SWITCH_COOLDOWN_MS = 1_500; // تبريد قبل تبديل المتحدث (يمنع الترنح)
 const SPEAKER_FOCUS_MIN_RMS_DIFF = 50;     // أقل فرق RMS لتبديل المتحدث
 
-// تأكيدات صوتية فورية بأسلوب الكسا
-const CONFIRMATIONS = [
-  "حاضر", "تمام", "أمرك", "وكو", "طيب", "ماشي", "بشر", "إن شاء الله"
-];
-let lastConfirmationIndex = -1;
-function getRandomConfirmation() {
-  // تجنب تكرار نفس التأكيد مرتين متتاليين
-  let idx;
-  do {
-    idx = Math.floor(Math.random() * CONFIRMATIONS.length);
-  } while (idx === lastConfirmationIndex && CONFIRMATIONS.length > 1);
-  lastConfirmationIndex = idx;
-  return CONFIRMATIONS[idx];
-}
-
-// نطق تأكيد سريع (بدون انتظار طويل)
-async function speakConfirmation(session, text) {
-  if (!session.active) return;
-  try {
-    const tts = new MsEdgeTTS();
-    await tts.setMetadata(TTS_VOICE, OUTPUT_FORMAT.WEBM_24KHZ_16BIT_MONO_OPUS);
-    const { audioStream } = tts.toStream(text);
-    const resource = createAudioResource(audioStream, { inputType: StreamType.WebmOpus });
-    session.player.play(resource);
-    await entersState(session.player, AudioPlayerStatus.Playing, 5_000);
-    await entersState(session.player, AudioPlayerStatus.Idle, 5_000);
-  } catch (e) {
-    console.log(`confirmation TTS error: ${e.message}`);
-  }
-}
-
 const SYSTEM_PROMPT =
   "اسمك علشكا. أنت بوت صوتي بديسكورد. احچي باللهجة العراقية بشكل ودود وطبيعي. " +
   "خلي ردودك قصيرة جداً (جملة أو جملتين) لأنها تنقرا بالصوت. " +
@@ -650,8 +619,8 @@ async function speak(session, text) {
 }
 
 async function post(session, text) {
-  // معطل: لا ترسل نصوص للقناة ( chỉ صوتي)
-  console.log(`[text disabled] ${text.slice(0, 100)}`);
+  // معطل تماماً: لا نصوص في القناة، يعمل بالذكاء الاصطناعي الصوتي فقط
+  // لا نطبع حتى في الكونسول لتقليل الضوضاء
 }
 
 // إضافة طلب لطابور الردود (معالجة متسلسلة)
@@ -1000,21 +969,21 @@ async function join(interaction) {
     });
     connection.on(VoiceConnectionStatus.Destroyed, () => destroySession(interaction.guildId));
     listen(session);
-    await interaction.editReply("دخلت! احچي وياي.");
+    await interaction.editReply({ content: "دخلت! احچي وياي.", ephemeral: true });
   } catch (e) {
     console.log(`join error: ${e.stack || e}`);
     getVoiceConnection(interaction.guildId)?.destroy();
     sessions.delete(interaction.guildId);
-    await interaction.editReply(`فشل الدخول: ${e.message}`);
+    await interaction.editReply({ content: `فشل الدخول: ${e.message}`, ephemeral: true });
   } finally {
     joining.delete(interaction.guildId);
   }
 }
 
 async function leave(interaction) {
-  if (!sessions.has(interaction.guildId)) return interaction.reply("ما أني بأي روم صوتي.");
+  if (!sessions.has(interaction.guildId)) return interaction.reply({ content: "ما أني بأي روم صوتي.", ephemeral: true });
   await destroySession(interaction.guildId);
-  await interaction.reply("بالسلامة!");
+  await interaction.reply({ content: "بالسلامة!", ephemeral: true });
 }
 
 client.on(Events.InteractionCreate, async (interaction) => {
