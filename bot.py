@@ -97,19 +97,19 @@ SYSTEM = (
     "انت مساعد صوتي ذكي مثل أليكسا داخل روم صوتي بدسكورد. "
     "جاوب بلهجة عراقية عفوية وقصيرة (جملة او جملتين) وبصوت طبيعي. "
     "لا تقرأ رموز او ايموجي. اذا انقاطعت اسكت فوراً. "
-    "ستصلك رسائل نظامية مثل [المتحدث الآن: الاسم] لتعرف من الشخص الذي يتكلم الآن بالروم؛ "
-    "تعرّف على كل شخص باسمه وتكلم معه باسمه بشكل طبيعي بدون ما تقرأ عبارة [المتحدث الآن:]. "
+    "اذا سألك احد عن اسم الروم الصوتي او السيرفر او منو الموجودين بالروم او منو دا يحجي الآن، "
+    "استدعِ الأداة get_room_info حتى تعطيهم المعلومة المحدثة بالضبط. "
     "اذا طلب منك المستخدم المغادرة او الخروج من الروم (مثل: غادر، اطلع، اطلع من الروم، اخرج، روح، باي، مع السلامة)، "
     "استدعِ الأداة leave_voice_channel وودّعه بجملة قصيرة."
 )
 if WAKE_WORD:
     SYSTEM += (
-        f" اسمك هو ({WAKE_WORD}) وممكن ينادوك ({WAKE_WORD}، يا {WAKE_WORD}، هاي {WAKE_WORD}، الشكا، علشكة، الشكة). "
+        f" اسمك هو ({WAKE_WORD}) وممكن ينادوك ({WAKE_WORD}، يا {WAKE_WORD}، هاي {WAKE_WORD}، الشكا، علشكة، الشكة، عشكا، شكا). "
         "اذا سألك احد عن اسمك كول اسمي " + WAKE_WORD + ". "
         "تعمل بنظام محادثة مثل أليكسا: "
         f"1) في وضع الانتظار: لا تتكلم ولا ترد ولا تصدر اي صوت ابداً الا اذا ناداك شخص باسمك ({WAKE_WORD}). "
         "اذا الناس يحجون بيناتهم بدون ما ينادوك، ابقى ساكت تماماً. "
-        f"2) بمجرد ما يناديك اي شخص باسمك ({WAKE_WORD}) (مثلاً: هاي {WAKE_WORD})، افتح المحادثة ورد عليه باسمه وتكلم مع كل شخص يحجي وياك بالروم بشكل طبيعي بدون ما يحتاجون يعيدون اسمك."
+        f"2) بمجرد ما يناديك اي شخص باسمك ({WAKE_WORD}) (مثلاً: هاي {WAKE_WORD})، افتح المحادثة ورد عليه وتكلم مع كل شخص يحجي وياك بالروم بشكل طبيعي بدون ما يحتاجون يعيدون اسمك."
     )
 
 
@@ -134,11 +134,17 @@ def _matches_wake(text: str) -> bool:
         "علشقه",
         "الشقا",
         "الشقه",
+        "عشكا",
+        "عشكه",
+        "الاشكا",
         "علشك",
+        "شكا",
+        "شكه",
         "alshka",
         "ashka",
         "alashka",
         "alshaka",
+        "shka",
     }
     return any(v and (v in t or v in t_ns) for v in variants)
 
@@ -203,7 +209,7 @@ CLIENTS = {
 COMBOS = [(v, m) for v in API_VERSIONS for m in MODELS]
 STATS = {"mic_packets": 0, "gemini_audio": 0}
 
-LEAVE_TOOL = types.Tool(
+BOT_TOOLS = types.Tool(
     function_declarations=[
         types.FunctionDeclaration(
             name="leave_voice_channel",
@@ -212,25 +218,36 @@ LEAVE_TOOL = types.Tool(
                 "من الروم الصوتي (مثل: غادر، اطلع، اطلع من الروم، اخرج، روح، باي، مع السلامة)."
             ),
             parameters=types.Schema(type=types.Type.OBJECT, properties={}),
-        )
+        ),
+        types.FunctionDeclaration(
+            name="get_room_info",
+            description=(
+                "جلب معلومات الروم الصوتي الحالي: اسم السيرفر، اسم الروم الصوتي، "
+                "قائمة أسماء الأشخاص الصاعدين بالروم حالياً، واسم آخر شخص يتكلم."
+            ),
+            parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        ),
     ]
 )
 
-LIVE_CONFIG = types.LiveConnectConfig(
-    response_modalities=["AUDIO"],
-    system_instruction=SYSTEM,
-    tools=[LEAVE_TOOL],
-    speech_config=types.SpeechConfig(
-        voice_config=types.VoiceConfig(
-            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)
-        )
-    ),
-    input_audio_transcription=types.AudioTranscriptionConfig(),
-    output_audio_transcription=types.AudioTranscriptionConfig(),
-    context_window_compression=types.ContextWindowCompressionConfig(
-        sliding_window=types.SlidingWindow()
-    ),
-)
+
+def build_live_config(room_context: str = "") -> types.LiveConnectConfig:
+    sys_text = SYSTEM + ("\n" + room_context if room_context else "")
+    return types.LiveConnectConfig(
+        response_modalities=["AUDIO"],
+        system_instruction=sys_text,
+        tools=[BOT_TOOLS],
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)
+            )
+        ),
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+        context_window_compression=types.ContextWindowCompressionConfig(
+            sliding_window=types.SlidingWindow()
+        ),
+    )
 
 FRAME_BYTES = 3840  # 20ms من 48kHz ستيريو 16-bit
 
@@ -306,10 +323,6 @@ class GeminiSink(voice_recv.AudioSink):
             self.voice_session.note_speaker(user)
             if self.voice_session.convo_open:
                 self.voice_session.touch_activity()
-            name = getattr(user, "display_name", str(user.id))
-            if user.id != self.voice_session.last_announced_speaker_id:
-                self.voice_session.last_announced_speaker_id = user.id
-                self.loop.call_soon_threadsafe(self.queue.put_nowait, ("speaker", name))
         out = mono.astype(np.int16).tobytes()
         self.loop.call_soon_threadsafe(self.queue.put_nowait, out)
 
@@ -404,10 +417,34 @@ class VoiceSession:
                 return
             await asyncio.sleep(0.1)
 
+    def get_room_info_dict(self) -> dict:
+        ch = getattr(self.vc, "channel", None)
+        guild = getattr(self.vc, "guild", None)
+        members = []
+        if ch is not None:
+            members = [m.display_name for m in getattr(ch, "members", []) if not getattr(m, "bot", False)]
+        return {
+            "server_name": guild.name if guild else "غير معروف",
+            "channel_name": ch.name if ch else "غير معروف",
+            "members_count": len(members),
+            "members": members,
+            "current_speaker": self.last_speaker_name or "غير معروف",
+        }
+
+    def _room_context_text(self) -> str:
+        info = self.get_room_info_dict()
+        names = "، ".join(info["members"]) if info["members"] else "لا يوجد أحد حالياً"
+        return (
+            f"معلومات الروم الصوتي الحالي: السيرفر ({info['server_name']})، "
+            f"الروم الصوتي ({info['channel_name']})، "
+            f"الأشخاص الصاعدين بالروم ({info['members_count']}): {names}."
+        )
+
     async def _run(self):
         loop = asyncio.get_running_loop()
         await self._wait_dave_ready(3.0)
         print("[1] starting session, connected =", self.vc.is_connected())
+        print("[room]", self._room_context_text())
         print("[2] playback will start when Gemini speaks")
         sink = GeminiSink(loop, self.queue, self.owner_id, self)
         if voice_recv_dave and hasattr(voice_recv_dave, "listen"):
@@ -420,7 +457,8 @@ class VoiceSession:
             try:
                 version, model = COMBOS[self.model_idx % len(COMBOS)]
                 print(f"[4] connecting to Gemini Live, model={model}, api={version}")
-                async with CLIENTS[version].aio.live.connect(model=model, config=LIVE_CONFIG) as session:
+                live_cfg = build_live_config(self._room_context_text())
+                async with CLIENTS[version].aio.live.connect(model=model, config=live_cfg) as session:
                     self.connected_ok = True
                     print(f"[5] Gemini Live session started with {model} ({version})")
                     if not self.greeted:
@@ -525,24 +563,7 @@ class VoiceSession:
         silence = b"\x00" * 640  # 20ms سكوت 16kHz
         while True:
             try:
-                item = await asyncio.wait_for(self.queue.get(), timeout=0.02)
-                if isinstance(item, tuple) and item[0] == "speaker":
-                    speaker_name = item[1]
-                    print(f"[متحدث] {speaker_name}")
-                    if self.speaker_tags_ok:
-                        try:
-                            await session.send_client_content(
-                                turns=types.Content(
-                                    role="user",
-                                    parts=[types.Part(text=f"[المتحدث الآن: {speaker_name}]")],
-                                ),
-                                turn_complete=False,
-                            )
-                        except Exception as e:
-                            print("speaker tag disabled:", repr(e)[:200])
-                            self.speaker_tags_ok = False
-                    continue
-                chunk = item
+                chunk = await asyncio.wait_for(self.queue.get(), timeout=0.02)
                 last_audio = time.monotonic()
                 ended = False
                 await session.send_realtime_input(
@@ -566,12 +587,17 @@ class VoiceSession:
             async for response in session.receive():
                 if response.tool_call and response.tool_call.function_calls:
                     for fc in response.tool_call.function_calls:
+                        resp_payload = None
                         if fc.name == "leave_voice_channel":
                             if not WAKE_WORD or self.convo_open or _matches_wake(self.recent_input_text):
                                 self.request_leave(f"tool:{fc.id}")
                                 resp_payload = {"status": "leaving", "instruction": "ودّع المستخدم بجملة عراقية قصيرة جداً."}
                             else:
                                 resp_payload = {"status": "ignored", "instruction": "لا تغادر ولا تتكلم لأن المستخدم لم ينادك."}
+                        elif fc.name == "get_room_info":
+                            resp_payload = self.get_room_info_dict()
+                            print("[أداة get_room_info]", resp_payload)
+                        if resp_payload is not None:
                             try:
                                 await session.send_tool_response(
                                     function_responses=[
@@ -616,7 +642,7 @@ class VoiceSession:
                                     self.pending_audio.append(part.inline_data.data)
                 if sc.turn_complete:
                     if self.pending_audio and not self.convo_open:
-                        print("[تجاهل] تم كتم رد عشوائي (ما حد نادى علشكا)")
+                        print(f"[تجاهل] كتمت رد عشوائي | النص المسموع: {self.recent_input_text!r}")
                     self.pending_audio.clear()
                     self.recent_input_text = ""
                     self.allow_greeting_audio = False
