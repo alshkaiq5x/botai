@@ -109,7 +109,7 @@ if WAKE_WORD:
         "تعمل بنظام محادثة مثل أليكسا: "
         f"1) في وضع الانتظار: لا تتكلم ولا ترد ولا تصدر اي صوت ابداً الا اذا ناداك شخص باسمك ({WAKE_WORD}). "
         "اذا الناس يحجون بيناتهم بدون ما ينادوك، ابقى ساكت تماماً. "
-        f"2) بمجرد ما يناديك اي شخص باسمك ({WAKE_WORD}) (مثلاً: هاي {WAKE_WORD})، افتح المحادثة ورد عليه وتكلم مع كل شخص يحجي وياك بالروم بشكل طبيعي بدون ما يحتاجون يعيدون اسمك."
+        f"2) بمجرد ما يناديك اي شخص باسمك ({WAKE_WORD}) (مثلاً: هاي {WAKE_WORD})، افتح معه محادثة مركزة ورد عليه باسمه وانتظر رده وكمّل المحادثة معه بشكل طبيعي بدون ما يحتاج يعيد اسمك."
     )
 
 
@@ -310,7 +310,11 @@ class GeminiSink(voice_recv.AudioSink):
     def write(self, user, data):
         if user is None or getattr(user, "bot", False):
             return
-        if not LISTEN_ALL and user.id != self.owner_id:
+        active = self.voice_session.active_user_id
+        if self.voice_session.convo_open and active is not None:
+            if user.id != active:
+                return  # مركّز على الشخص اللي ناداه فقط
+        elif not LISTEN_ALL and user.id != self.owner_id:
             return
         STATS["mic_packets"] += 1
         a = np.frombuffer(data.pcm, dtype=np.int16)
@@ -318,9 +322,9 @@ class GeminiSink(voice_recv.AudioSink):
             return
         mono = a[: a.size // 2 * 2].reshape(-1, 2).astype(np.float32).mean(axis=1)
         mono = mono[: mono.size // 3 * 3].reshape(-1, 3).mean(axis=1)  # 48k -> 16k
-        is_speech = float(np.abs(mono).mean()) > 150.0
-        if is_speech:
-            self.voice_session.note_speaker(user)
+        energy = float(np.abs(mono).mean())
+        if energy > 150.0:
+            self.voice_session.note_speaker(user, energy)
             if self.voice_session.convo_open:
                 self.voice_session.touch_activity()
         out = mono.astype(np.int16).tobytes()
@@ -340,13 +344,15 @@ class VoiceSession:
         self.connected_ok = False
         self.greeted = False
         self.convo_open: bool = False
+        self.active_user_id: int | None = None
+        self.active_user_name: str = ""
         self.allow_greeting_audio: bool = False
         self.pending_audio: list[bytes] = []
         self.recent_input_text: str = ""
+        self.recent_speakers: list[tuple[float, int, str, float]] = []
+        self.speaker_lock = threading.Lock()
         self.last_speaker_id: int | None = None
         self.last_speaker_name: str = ""
-        self.last_announced_speaker_id: int | None = None
-        self.speaker_tags_ok: bool = True
         self.last_activity: float = 0.0
         self.leave_requested: bool = False
         self.leave_requested_at: float = 0.0
@@ -365,9 +371,31 @@ class VoiceSession:
             self.leave_requested_at = time.monotonic()
             print(f"[مغادرة] سيتم الخروج من الروم [{reason}]")
 
-    def note_speaker(self, user):
+    def note_speaker(self, user, energy: float = 200.0):
+        now = time.monotonic()
+        name = getattr(user, "display_name", str(user.id))
         self.last_speaker_id = user.id
-        self.last_speaker_name = getattr(user, "display_name", str(user.id))
+        self.last_speaker_name = name
+        with self.speaker_lock:
+            self.recent_speakers.append((now, user.id, name, energy))
+            cutoff = now - 2.5
+            if len(self.recent_speakers) > 200:
+                self.recent_speakers = [x for x in self.recent_speakers if x[0] >= cutoff]
+
+    def _pick_caller(self) -> tuple[int | None, str]:
+        now = time.monotonic()
+        cutoff = now - 2.5
+        totals: dict[int, float] = {}
+        names: dict[int, str] = {}
+        with self.speaker_lock:
+            self.recent_speakers = [x for x in self.recent_speakers if x[0] >= cutoff]
+            for _, uid, name, energy in self.recent_speakers:
+                totals[uid] = totals.get(uid, 0.0) + energy
+                names[uid] = name
+        if totals:
+            best_uid = max(totals, key=totals.get)
+            return best_uid, names[best_uid]
+        return self.last_speaker_id, self.last_speaker_name
 
     def touch_activity(self):
         self.last_activity = time.monotonic()
@@ -375,9 +403,12 @@ class VoiceSession:
     def open_convo(self, reason: str):
         if not WAKE_WORD or self.convo_open:
             return
+        uid, name = self._pick_caller()
         self.convo_open = True
+        self.active_user_id = uid
+        self.active_user_name = name
         self.last_activity = time.monotonic()
-        print(f"[محادثة] فتحت المحادثة للروم (المنادي: {self.last_speaker_name or '?'}) [{reason}]")
+        print(f"[محادثة] فتحت محادثة مركزة مع {name or '?'} ({uid}) [{reason}]")
         if self.pending_audio:
             for chunk in self.pending_audio:
                 self._play_audio(chunk)
@@ -428,7 +459,7 @@ class VoiceSession:
             "channel_name": ch.name if ch else "غير معروف",
             "members_count": len(members),
             "members": members,
-            "current_speaker": self.last_speaker_name or "غير معروف",
+            "current_speaker": self.active_user_name or self.last_speaker_name or "غير معروف",
         }
 
     def _room_context_text(self) -> str:
@@ -490,16 +521,16 @@ class VoiceSession:
                     bot.sessions.pop(guild.id, None)
                 should_leave = True
             except* _ConvoClosed:
-                self.last_announced_speaker_id = None
                 self.pending_audio.clear()
                 self.recent_input_text = ""
+                with self.speaker_lock:
+                    self.recent_speakers.clear()
                 self.player.clear()
             except* Exception as eg:  # الجلسة تنتهي كل كم دقيقة، نعيد الاتصال
                 print("Live session ended:", repr(eg)[:300])
                 if not self.connected_ok:
                     self.model_idx += 1  # جرب الموديل التالي
                     print("-> trying next model/api version")
-                self.last_announced_speaker_id = None
                 self.player.clear()
                 await asyncio.sleep(1)
             if should_leave:
@@ -522,9 +553,12 @@ class VoiceSession:
                 continue
             if time.monotonic() - self.last_activity >= CONVO_TIMEOUT:
                 print(
-                    f"[محادثة] أغلقت المحادثة بسبب السكوت ({CONVO_TIMEOUT:.0f}ث) -> رجعت لوضع الانتظار"
+                    f"[محادثة] أغلقت المحادثة مع {self.active_user_name or '?'} "
+                    f"بسبب السكوت ({CONVO_TIMEOUT:.0f}ث) -> رجعت لوضع الانتظار"
                 )
                 self.convo_open = False
+                self.active_user_id = None
+                self.active_user_name = ""
                 self.last_speaker_id = None
                 self.last_speaker_name = ""
                 raise _ConvoClosed()
