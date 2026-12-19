@@ -1,0 +1,218 @@
+import os
+import time
+import asyncio
+import threading
+
+import numpy as np
+import discord
+from discord import app_commands
+from discord.ext import voice_recv
+from google import genai
+from google.genai import types
+
+TOKEN = os.environ["DISCORD_TOKEN"]
+GEMINI_KEY = os.environ["GEMINI_API_KEY"]
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-live")
+VOICE = os.getenv("GEMINI_VOICE", "Charon")  # Puck, Charon, Kore, Fenrir, Aoede, Zephyr...
+WAKE_WORD = os.getenv("WAKE_WORD", "").strip()  # فارغ = يرد على كل كلام
+LISTEN_ALL = os.getenv("LISTEN_ALL", "0") == "1"  # 1 = يسمع كل من بالروم
+
+SYSTEM = (
+    "انت مساعد صوتي ذكي مثل اليكسا، تحجي وياي بشكل مباشر بروم صوتي. "
+    "جاوب بلهجة عراقية عفوية وقصيرة (جملة او جملتين) وبصوت طبيعي. "
+    "لا تقرأ رموز او ايموجي. اذا انقاطعت اسكت فوراً."
+)
+if WAKE_WORD:
+    SYSTEM += (
+        f" لا تجاوب ابداً الا اذا المتكلم ناداك باسم ({WAKE_WORD}). "
+        "اذا ما ناداك، لا تقول شي."
+    )
+
+client = genai.Client(api_key=GEMINI_KEY)
+
+LIVE_CONFIG = types.LiveConnectConfig(
+    response_modalities=["AUDIO"],
+    system_instruction=SYSTEM,
+    speech_config=types.SpeechConfig(
+        voice_config=types.VoiceConfig(
+            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)
+        )
+    ),
+    context_window_compression=types.ContextWindowCompressionConfig(
+        sliding_window=types.SlidingWindow()
+    ),
+)
+
+FRAME_BYTES = 3840  # 20ms من 48kHz ستيريو 16-bit
+
+
+class PlaybackSource(discord.AudioSource):
+    """يشغل صوت Gemini (24kHz مونو) داخل دسكورد (48kHz ستيريو) بشكل مستمر."""
+
+    def __init__(self):
+        self.buf = bytearray()
+        self.lock = threading.Lock()
+
+    def push(self, pcm24k: bytes):
+        pcm24k = pcm24k[: len(pcm24k) // 2 * 2]
+        s = np.frombuffer(pcm24k, dtype=np.int16)
+        s = np.repeat(s, 2)  # 24k -> 48k
+        stereo = np.column_stack((s, s)).ravel()
+        with self.lock:
+            self.buf.extend(stereo.tobytes())
+
+    def clear(self):
+        with self.lock:
+            self.buf.clear()
+
+    def read(self) -> bytes:
+        with self.lock:
+            if len(self.buf) >= FRAME_BYTES:
+                chunk = bytes(self.buf[:FRAME_BYTES])
+                del self.buf[:FRAME_BYTES]
+                return chunk
+            if self.buf:
+                chunk = bytes(self.buf) + b"\x00" * (FRAME_BYTES - len(self.buf))
+                self.buf.clear()
+                return chunk
+        return b"\x00" * FRAME_BYTES  # سكوت (لا ترجع b"" حتى ما يوقف التشغيل)
+
+    def is_opus(self) -> bool:
+        return False
+
+
+class GeminiSink(voice_recv.AudioSink):
+    """يستقبل صوت الدسكورد (48kHz ستيريو) ويحوله 16kHz مونو ويحطه بالطابور."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, queue: asyncio.Queue, owner_id: int):
+        super().__init__()
+        self.loop = loop
+        self.queue = queue
+        self.owner_id = owner_id
+
+    def wants_opus(self) -> bool:
+        return False
+
+    def write(self, user, data):
+        if user is None or getattr(user, "bot", False):
+            return
+        if not LISTEN_ALL and user.id != self.owner_id:
+            return
+        a = np.frombuffer(data.pcm, dtype=np.int16)
+        if a.size < 12:
+            return
+        mono = a[: a.size // 2 * 2].reshape(-1, 2).astype(np.float32).mean(axis=1)
+        mono = mono[: mono.size // 3 * 3].reshape(-1, 3).mean(axis=1)  # 48k -> 16k
+        out = mono.astype(np.int16).tobytes()
+        self.loop.call_soon_threadsafe(self.queue.put_nowait, out)
+
+    def cleanup(self):
+        pass
+
+
+class VoiceSession:
+    def __init__(self, vc: voice_recv.VoiceRecvClient, owner_id: int):
+        self.vc = vc
+        self.owner_id = owner_id
+        self.queue: asyncio.Queue = asyncio.Queue()
+        self.player = PlaybackSource()
+
+    async def run(self):
+        loop = asyncio.get_running_loop()
+        self.vc.play(self.player)
+        self.vc.listen(GeminiSink(loop, self.queue, self.owner_id))
+        while self.vc.is_connected():
+            try:
+                async with client.aio.live.connect(model=MODEL, config=LIVE_CONFIG) as session:
+                    print("Gemini Live session started")
+                    async with asyncio.TaskGroup() as tg:
+                        tg.create_task(self.send_loop(session))
+                        tg.create_task(self.recv_loop(session))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # الجلسة تنتهي كل كم دقيقة، نعيد الاتصال
+                print("Live session ended:", repr(e))
+                self.player.clear()
+                await asyncio.sleep(1)
+
+    async def send_loop(self, session):
+        last_audio = 0.0
+        ended = True
+        silence = b"\x00" * 640  # 20ms سكوت 16kHz
+        while True:
+            try:
+                chunk = await asyncio.wait_for(self.queue.get(), timeout=0.02)
+                last_audio = time.monotonic()
+                ended = False
+                await session.send_realtime_input(
+                    audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000")
+                )
+            except asyncio.TimeoutError:
+                if ended:
+                    continue
+                gap = time.monotonic() - last_audio
+                if gap < 1.0:
+                    # نكمل نرسل سكوت حتى Gemini يعرف انك خلصت كلام
+                    await session.send_realtime_input(
+                        audio=types.Blob(data=silence, mime_type="audio/pcm;rate=16000")
+                    )
+                else:
+                    await session.send_realtime_input(audio_stream_end=True)
+                    ended = True
+
+    async def recv_loop(self, session):
+        while True:
+            async for response in session.receive():
+                sc = response.server_content
+                if not sc:
+                    continue
+                if sc.interrupted:
+                    self.player.clear()  # قاطعته، يسكت فوراً
+                if sc.model_turn:
+                    for part in sc.model_turn.parts:
+                        if part.inline_data and part.inline_data.data:
+                            self.player.push(part.inline_data.data)
+
+
+class Bot(discord.Client):
+    def __init__(self):
+        super().__init__(intents=discord.Intents.default())
+        self.tree = app_commands.CommandTree(self)
+        self.sessions: dict[int, asyncio.Task] = {}
+
+    async def setup_hook(self):
+        await self.tree.sync()
+
+    async def on_ready(self):
+        print(f"Logged in as {self.user}")
+
+
+bot = Bot()
+
+
+@bot.tree.command(name="join", description="ادخل الروم الصوتي وابدأ احجي وياك")
+async def join(interaction: discord.Interaction):
+    if not interaction.user.voice or not interaction.user.voice.channel:
+        return await interaction.response.send_message("ادخل روم صوتي اول.", ephemeral=True)
+    if interaction.guild.voice_client:
+        return await interaction.response.send_message("انا موجود بروم هسه.", ephemeral=True)
+    await interaction.response.defer()
+    vc = await interaction.user.voice.channel.connect(cls=voice_recv.VoiceRecvClient)
+    session = VoiceSession(vc, interaction.user.id)
+    bot.sessions[interaction.guild.id] = asyncio.create_task(session.run())
+    await interaction.followup.send("هلا! احجي وياي 🎙️")
+
+
+@bot.tree.command(name="leave", description="اطلع من الروم الصوتي")
+async def leave(interaction: discord.Interaction):
+    vc = interaction.guild.voice_client
+    if not vc:
+        return await interaction.response.send_message("ما موجود بأي روم.", ephemeral=True)
+    task = bot.sessions.pop(interaction.guild.id, None)
+    if task:
+        task.cancel()
+    await vc.disconnect()
+    await interaction.response.send_message("مع السلامة 👋")
+
+
+bot.run(TOKEN)

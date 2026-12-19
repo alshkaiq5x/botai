@@ -1,0 +1,5 @@
+discord.py[voice]>=2.7.0
+davey
+discord-ext-voice-recv
+google-genai>=1.0.0
+numpy
