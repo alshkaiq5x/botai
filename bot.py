@@ -13,6 +13,12 @@ from google import genai
 from google.genai import types
 
 try:
+    import davey as _davey
+    print("versions:", "discord.py=" + discord.__version__, "davey=" + getattr(_davey, "__version__", "?"), "has_dave=" + str(getattr(discord.voice_state, "has_dave", "?")))
+except Exception as _e:
+    print("versions:", "discord.py=" + discord.__version__, "davey=MISSING", repr(_e))
+
+try:
     import voice_recv_dave
 
     _ok = voice_recv_dave.install()  # يفك تشفير DAVE للصوت الداخل
@@ -197,7 +203,11 @@ class VoiceSession:
         loop = asyncio.get_running_loop()
         print("[1] starting session, connected =", self.vc.is_connected())
         print("[2] playback will start when Gemini speaks")
-        self.vc.listen(GeminiSink(loop, self.queue, self.owner_id))
+        sink = GeminiSink(loop, self.queue, self.owner_id)
+        if voice_recv_dave and hasattr(voice_recv_dave, "listen"):
+            await voice_recv_dave.listen(self.vc, sink)
+        else:
+            self.vc.listen(sink)
         print("[3] listening started")
         while self.vc.is_connected():
             try:
