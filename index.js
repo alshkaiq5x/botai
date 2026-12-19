@@ -9,7 +9,6 @@ const {
 const prism = require("prism-media");
 const fs = require("fs");
 const path = require("path");
-const { spawn } = require("child_process");
 const { MsEdgeTTS, OUTPUT_FORMAT } = require("msedge-tts");
 
 // DAVE (E2EE) handshake and per-packet decrypt are done inside @discordjs/voice.
@@ -98,7 +97,6 @@ const DATA_FILE = path.join(DATA_DIR, "people.json");
 // GuildMembers intent (privileged) لازم فقط لجلب اسم عضو مو موجود بالكاش.
 // لازم تفعيله من Discord Developer Portal قبل تشغيله وإلا login يفشل.
 const USE_MEMBER_INTENT = process.env.GUILD_MEMBERS_INTENT === "1";
-const YT_RE = /^https?:\/\/(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\/\S+$/i;
 let people = {};
 try { people = JSON.parse(fs.readFileSync(DATA_FILE, "utf8")); } catch {}
 
@@ -639,7 +637,6 @@ async function think(session, text, person) {
 
 async function speak(session, text) {
   console.log(`[DEBUG] speak() starting: "${text.slice(0, 50)}..."`);
-  stopMusic(session);
   const tts = new MsEdgeTTS();
   await tts.setMetadata(TTS_VOICE, OUTPUT_FORMAT.WEBM_24KHZ_16BIT_MONO_OPUS);
   const { audioStream } = tts.toStream(text);
@@ -657,7 +654,32 @@ async function post(session, text) {
   console.log(`[text disabled] ${text.slice(0, 100)}`);
 }
 
-async function handleUtterance(session, pcm, userId) {
+// إضافة طلب لطابور الردود (معالجة متسلسلة)
+function enqueueResponse(session, pcm, userId) {
+  return new Promise((resolve, reject) => {
+    session.responseQueue.push({ pcm, userId, resolve, reject });
+    processResponseQueue(session);
+  });
+}
+
+async function processResponseQueue(session) {
+  if (session.processingQueue || session.responseQueue.length === 0) return;
+  session.processingQueue = true;
+  
+  while (session.responseQueue.length > 0) {
+    const { pcm, userId, resolve, reject } = session.responseQueue.shift();
+    try {
+      await handleUtteranceInternal(session, pcm, userId);
+      resolve();
+    } catch (e) {
+      reject(e);
+    }
+  }
+  
+  session.processingQueue = false;
+}
+
+async function handleUtteranceInternal(session, pcm, userId) {
   session.busy = true;
   try {
     const duration = (pcm.length / (RATE * CHANNELS * 2)).toFixed(1);
@@ -719,33 +741,11 @@ async function handleUtterance(session, pcm, userId) {
       const confirmation = getRandomConfirmation();
       await speakConfirmation(session, confirmation);
       savePeople();
-      stopMusic(session);
       const bye = `تدلل ${person.name}، بالسلامة!`;
       await post(session, `🎤 ${person.name}: ${text}\n👋 ${bye}`);
       try { if (session.active) await speak(session, bye); }
       catch (e) { console.log(`TTS error on leave: ${e.message}`); }
       await destroySession(session.guild.id);
-      return;
-    }
-    // أوامر صوتية للموسيقى: "شغل <اسم أغنية>" / "وكف"
-    const STOP_RE = /^\W*(وكف|وقف|اطفي|أطفي|سكت|كافي)/;
-    const PLAY_RE = /(?:شغل|شغّل|شغلي|شغال|شغلو|دز|اسمعني|سمعني)\s+(.{2,})/;
-    const pm = text.match(PLAY_RE);
-    if (session.music && STOP_RE.test(text)) { 
-      const confirmation = getRandomConfirmation();
-      await speakConfirmation(session, confirmation);
-      stopMusic(session); 
-      await post(session, `⏹ ${person.name} وقف الموسيقى`); 
-      return; 
-    }
-    if (pm) {
-      const q = pm[1].replace(/[.،,!؟?]+$/g, "").trim();
-      console.log(`music request: ${q}`);
-      const confirmation = getRandomConfirmation();
-      await speakConfirmation(session, confirmation);
-      await post(session, `🎵 ${person.name} طلب: ${q}`);
-      try { await startMusic(session, q); }
-      catch (e) { await post(session, `⚠️ ما كدرت أشغل: ${shortError(e)}`); }
       return;
     }
     // أوامر صوتية للذاكرة
@@ -806,10 +806,6 @@ async function handleUtterance(session, pcm, userId) {
       return;
     }
     
-    if (session.music) {
-      console.log(`[DEBUG] music playing, ignoring non-music command`);
-      return; // أثناء الأغنية: فقط أوامر شغل/وكف/انزل/ذاكرة
-    }
     let reply, leave = false;
     try {
       console.log(`[DEBUG] calling think()...`);
@@ -838,6 +834,11 @@ async function handleUtterance(session, pcm, userId) {
   } finally {
     session.busy = false;
   }
+}
+
+// دالة الغلاف التي تستخدم الطابور
+async function handleUtterance(session, pcm, userId) {
+  return enqueueResponse(session, pcm, userId);
 }
 
 function listen(session) {
@@ -949,7 +950,6 @@ async function destroySession(guildId) {
   if (!s) return;
   s.active = false;
   sessions.delete(guildId);
-  stopMusic(s);
   s.player.stop(true);
   try { s.connection.destroy(); } catch {}
 }
@@ -977,9 +977,12 @@ async function join(interaction) {
     connection.subscribe(player);
     const session = {
       connection, player, channel: interaction.channel, history: [],
-      guild: channel.guild, channelId: channel.id, music: null,
+      guild: channel.guild, channelId: channel.id,
       busy: false, active: true, listening: new Set(), seen: new Set(),
       followUpUntil: 0, // timestamp لانتهاء وضع المتابعة
+      // Queue for sequential response processing
+      responseQueue: [],           // طابور الردود
+      processingQueue: false,      // هل يتم معالجة الطابور حالياً
       // Smart Speaker Focus
       focusedSpeakerId: null,      // userId المتحدث المركز عليه حالياً
       focusedSpeakerRMS: 0,        // RMS المتحدث المركز عليه
@@ -1008,72 +1011,6 @@ async function join(interaction) {
   }
 }
 
-function stopMusic(session) {
-  if (!session.music) return false;
-  const m = session.music;
-  session.music = null;
-  try { m.yt.kill("SIGKILL"); } catch {}
-  try { m.ff.kill("SIGKILL"); } catch {}
-  session.player.stop(true);
-  return true;
-}
-
-function ytCookiesFile() {
-  const c = process.env.YT_COOKIES;
-  if (!c) return null;
-  const f = "/tmp/yt-cookies.txt";
-  try { fs.writeFileSync(f, c.replace(/\\n/g, "\n")); return f; } catch { return null; }
-}
-
-async function startMusic(session, input) {
-  stopMusic(session);
-  const target = YT_RE.test(input) ? input : `ytsearch1:${input}`;
-  const cookies = ytCookiesFile();
-  const args = ["-q", "--no-warnings", "-f", "bestaudio/best", "--no-playlist", "-o", "-"];
-  if (cookies) args.push("--cookies", cookies);
-  const yt = spawn("yt-dlp", [...args, target], { stdio: ["ignore", "pipe", "pipe"] });
-  const ff = spawn("ffmpeg", ["-loglevel", "error", "-i", "pipe:0", "-vn", "-f", "s16le",
-    "-ar", "48000", "-ac", "2", "pipe:1"], { stdio: ["pipe", "pipe", "pipe"] });
-  let err = "";
-  yt.stderr.on("data", (d) => { err += d; });
-  ff.stderr.on("data", (d) => { err += d; });
-  yt.stdout.pipe(ff.stdin);
-  yt.stdout.on("error", () => {}); ff.stdin.on("error", () => {});
-  yt.on("error", (e) => { err += `yt-dlp: ${e.message}`; });
-  // بدون هذا، غياب ffmpeg يطلق error بلا listener ويطيح العملية كاملة
-  ff.on("error", (e) => { err += `ffmpeg: ${e.message}`; });
-  const music = { yt, ff };
-  session.music = music;
-  try {
-    // ننتظر أول بيانات صوت فعلية قبل التشغيل
-    await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error("timeout")), 45_000);
-      ff.stdout.once("readable", () => { clearTimeout(t); resolve(); });
-      ff.once("close", () => { clearTimeout(t); reject(new Error("no audio")); });
-    });
-  } catch (e) {
-    if (session.music === music) stopMusic(session);
-    console.log(`play failed (${e.message}): ${err}`);
-    const blocked = /sign in|not a bot|cookies/i.test(err);
-    throw new Error(blocked ? "يوتيوب يحجب سيرفر البوت (يحتاج YT_COOKIES)" : (err.trim().split("\n").pop() || e.message).slice(0, 200));
-  }
-  session.player.play(createAudioResource(ff.stdout, { inputType: StreamType.Raw }));
-  console.log(`music playing: ${target}`);
-  session.player.once(AudioPlayerStatus.Idle, () => {
-    console.log(`music ended: ${err.trim().slice(-200)}`);
-    if (session.music === music) stopMusic(session);
-  });
-}
-
-async function play(interaction) {
-  const session = sessions.get(interaction.guildId);
-  if (!session) return interaction.reply("خليني أدخل الروم أول بأمر /join.");
-  const q = interaction.options.getString("url", true).trim();
-  await interaction.deferReply();
-  try { await startMusic(session, q); await interaction.editReply(`شغلت: ${q}`); }
-  catch (e) { await interaction.editReply(`ما كدرت أشغل: ${e.message}`); }
-}
-
 async function leave(interaction) {
   if (!sessions.has(interaction.guildId)) return interaction.reply("ما أني بأي روم صوتي.");
   await destroySession(interaction.guildId);
@@ -1084,11 +1021,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
   if (!interaction.isChatInputCommand() || !interaction.guildId) return;
   try {
     if (interaction.commandName === "join") await join(interaction);
-    else if (interaction.commandName === "play") await play(interaction);
-    else if (interaction.commandName === "stop") {
-      const s = sessions.get(interaction.guildId);
-      await interaction.reply(s && stopMusic(s) ? "وقفت الموسيقى." : "ماكو شي يشتغل.");
-    }
     else if (interaction.commandName === "leave") await leave(interaction);
   } catch (e) { console.log(`command error: ${e.stack || e}`); }
 });
@@ -1097,9 +1029,6 @@ client.once(Events.ClientReady, async (c) => {
   console.log(`logged in as ${c.user.tag}`);
   const commands = [
     new SlashCommandBuilder().setName("join").setDescription("يدخل الروم الصوتي مالتك"),
-    new SlashCommandBuilder().setName("play").setDescription("يشغل رابط يوتيوب بالروم الصوتي")
-      .addStringOption((o) => o.setName("url").setDescription("رابط يوتيوب").setRequired(true)),
-    new SlashCommandBuilder().setName("stop").setDescription("يوقف الموسيقى"),
     new SlashCommandBuilder().setName("leave").setDescription("يطلع من الروم الصوتي"),
   ].map((x) => x.toJSON());
   await new REST().setToken(DISCORD_TOKEN).put(Routes.applicationCommands(c.user.id), { body: commands });
