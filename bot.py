@@ -109,6 +109,7 @@ class PlaybackSource(discord.AudioSource):
     def __init__(self):
         self.buf = bytearray()
         self.lock = threading.Lock()
+        self.empty_reads = 0
 
     def push(self, pcm24k: bytes):
         pcm24k = pcm24k[: len(pcm24k) // 2 * 2]
@@ -116,6 +117,7 @@ class PlaybackSource(discord.AudioSource):
         s = np.repeat(s, 2)  # 24k -> 48k
         stereo = np.column_stack((s, s)).ravel()
         with self.lock:
+            self.empty_reads = 0
             self.buf.extend(stereo.tobytes())
 
     def clear(self):
@@ -125,14 +127,19 @@ class PlaybackSource(discord.AudioSource):
     def read(self) -> bytes:
         with self.lock:
             if len(self.buf) >= FRAME_BYTES:
+                self.empty_reads = 0
                 chunk = bytes(self.buf[:FRAME_BYTES])
                 del self.buf[:FRAME_BYTES]
                 return chunk
             if self.buf:
+                self.empty_reads = 0
                 chunk = bytes(self.buf) + b"\x00" * (FRAME_BYTES - len(self.buf))
                 self.buf.clear()
                 return chunk
-        return b"\x00" * FRAME_BYTES  # سكوت (لا ترجع b"" حتى ما يوقف التشغيل)
+            self.empty_reads += 1
+            if self.empty_reads <= 25:  # نصف ثانية سكوت قبل ما نوقف (يمنع التقطيع)
+                return b"\x00" * FRAME_BYTES
+        return b""  # يوقف التشغيل، فيختفي المربع الأخضر
 
     def is_opus(self) -> bool:
         return False
@@ -189,8 +196,7 @@ class VoiceSession:
     async def _run(self):
         loop = asyncio.get_running_loop()
         print("[1] starting session, connected =", self.vc.is_connected())
-        self.vc.play(self.player)
-        print("[2] playback started")
+        print("[2] playback will start when Gemini speaks")
         self.vc.listen(GeminiSink(loop, self.queue, self.owner_id))
         print("[3] listening started")
         while self.vc.is_connected():
@@ -281,6 +287,11 @@ class VoiceSession:
                         if part.inline_data and part.inline_data.data:
                             STATS["gemini_audio"] += 1
                             self.player.push(part.inline_data.data)
+                            if not self.vc.is_playing():
+                                try:
+                                    self.vc.play(self.player)
+                                except Exception as e:
+                                    print("play error:", repr(e))
 
 
 class Bot(discord.Client):
