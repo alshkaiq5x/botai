@@ -109,8 +109,7 @@ if WAKE_WORD:
         "تعمل بنظام محادثة مثل أليكسا: "
         f"1) في وضع الانتظار: لا تتكلم ولا ترد ولا تصدر اي صوت ابداً الا اذا ناداك شخص باسمك ({WAKE_WORD}). "
         "اذا الناس يحجون بيناتهم بدون ما ينادوك، ابقى ساكت تماماً. "
-        f"2) بمجرد ما يناديك شخص باسمك ({WAKE_WORD}) (مثلاً: هاي {WAKE_WORD})، افتح معه محادثة ورد عليه باسمه (مثلاً: هلا فلان، تفضل) وانتظر كلامه، "
-        "وبعدها كمّل المحادثة معه بشكل طبيعي على كل كلامه بدون ما يحتاج يعيد اسمك."
+        f"2) بمجرد ما يناديك اي شخص باسمك ({WAKE_WORD}) (مثلاً: هاي {WAKE_WORD})، افتح المحادثة ورد عليه باسمه وتكلم مع كل شخص يحجي وياك بالروم بشكل طبيعي بدون ما يحتاجون يعيدون اسمك."
     )
 
 
@@ -277,25 +276,23 @@ class GeminiSink(voice_recv.AudioSink):
     def write(self, user, data):
         if user is None or getattr(user, "bot", False):
             return
-        active = self.voice_session.active_user_id
-        if active is not None:
-            if user.id != active:
-                return  # محادثة مفتوحة مع شخص واحد، نتجاهل الباقين
-            self.voice_session.touch_activity()
-        else:
-            if not LISTEN_ALL and user.id != self.owner_id:
-                return
-            self.voice_session.note_speaker(user)
-        name = getattr(user, "display_name", str(user.id))
-        if user.id != self.voice_session.last_announced_speaker_id:
-            self.voice_session.last_announced_speaker_id = user.id
-            self.loop.call_soon_threadsafe(self.queue.put_nowait, ("speaker", name))
+        if not LISTEN_ALL and user.id != self.owner_id:
+            return
         STATS["mic_packets"] += 1
         a = np.frombuffer(data.pcm, dtype=np.int16)
         if a.size < 12:
             return
         mono = a[: a.size // 2 * 2].reshape(-1, 2).astype(np.float32).mean(axis=1)
         mono = mono[: mono.size // 3 * 3].reshape(-1, 3).mean(axis=1)  # 48k -> 16k
+        is_speech = float(np.abs(mono).mean()) > 150.0
+        if is_speech:
+            self.voice_session.note_speaker(user)
+            if self.voice_session.convo_open:
+                self.voice_session.touch_activity()
+            name = getattr(user, "display_name", str(user.id))
+            if user.id != self.voice_session.last_announced_speaker_id:
+                self.voice_session.last_announced_speaker_id = user.id
+                self.loop.call_soon_threadsafe(self.queue.put_nowait, ("speaker", name))
         out = mono.astype(np.int16).tobytes()
         self.loop.call_soon_threadsafe(self.queue.put_nowait, out)
 
@@ -312,8 +309,7 @@ class VoiceSession:
         self.model_idx = 0
         self.connected_ok = False
         self.greeted = False
-        self.active_user_id: int | None = None
-        self.active_user_name: str = ""
+        self.convo_open: bool = False
         self.last_speaker_id: int | None = None
         self.last_speaker_name: str = ""
         self.last_announced_speaker_id: int | None = None
@@ -336,12 +332,11 @@ class VoiceSession:
         self.last_activity = time.monotonic()
 
     def open_convo(self, reason: str):
-        if not WAKE_WORD or self.active_user_id is not None or self.last_speaker_id is None:
+        if not WAKE_WORD or self.convo_open:
             return
-        self.active_user_id = self.last_speaker_id
-        self.active_user_name = self.last_speaker_name
+        self.convo_open = True
         self.last_activity = time.monotonic()
-        print(f"[محادثة] فتحت محادثة مع {self.active_user_name} ({self.active_user_id}) [{reason}]")
+        print(f"[محادثة] فتحت المحادثة للروم (المنادي: {self.last_speaker_name or '?'}) [{reason}]")
 
     async def run(self):
         try:
@@ -447,18 +442,16 @@ class VoiceSession:
                 if elapsed >= 4.0 or (elapsed >= 1.2 and not self.vc.is_playing()):
                     raise _LeaveRoom()
                 continue
-            if not WAKE_WORD or self.active_user_id is None:
+            if not WAKE_WORD or not self.convo_open:
                 continue
             if self.vc.is_playing():
                 self.touch_activity()
                 continue
             if time.monotonic() - self.last_activity >= CONVO_TIMEOUT:
                 print(
-                    f"[محادثة] أغلقت المحادثة مع {self.active_user_name} "
-                    f"بسبب السكوت ({CONVO_TIMEOUT:.0f}ث) -> رجعت لوضع الانتظار"
+                    f"[محادثة] أغلقت المحادثة بسبب السكوت ({CONVO_TIMEOUT:.0f}ث) -> رجعت لوضع الانتظار"
                 )
-                self.active_user_id = None
-                self.active_user_name = ""
+                self.convo_open = False
                 self.last_speaker_id = None
                 self.last_speaker_name = ""
                 raise _ConvoClosed()
@@ -561,7 +554,7 @@ class VoiceSession:
                     woke = WAKE_WORD and _matches_wake(txt)
                     if woke:
                         self.open_convo("wake_word")
-                    if (self.active_user_id is not None or woke or not WAKE_WORD) and _matches_leave(txt):
+                    if (self.convo_open or woke or not WAKE_WORD) and _matches_leave(txt):
                         self.request_leave("voice_text")
                 if sc.output_transcription and sc.output_transcription.text:
                     print("[البوت]", sc.output_transcription.text)
@@ -571,9 +564,9 @@ class VoiceSession:
                     for part in sc.model_turn.parts:
                         if part.inline_data and part.inline_data.data:
                             STATS["gemini_audio"] += 1
-                            if WAKE_WORD and self.active_user_id is None and self.last_speaker_id is not None:
+                            if WAKE_WORD and not self.convo_open and self.last_speaker_id is not None:
                                 self.open_convo("bot_reply")
-                            if self.active_user_id is not None:
+                            if self.convo_open:
                                 self.touch_activity()
                             self.player.push(part.inline_data.data)
                             if not self.vc.is_playing() and self._ensure_dave_ready():
