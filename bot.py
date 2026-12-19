@@ -71,7 +71,14 @@ def ensure_opus():
 
 ensure_opus()
 
-client = genai.Client(api_key=GEMINI_KEY)
+# google-genai 3.x صار يستخدم v1 افتراضياً وهذا ما يدعم Live (يعطي 404)، لذلك نحدد النسخة يدوياً
+_first = os.getenv("GEMINI_API_VERSION", "").strip()
+API_VERSIONS = list(dict.fromkeys([v for v in (_first, "v1beta", "v1alpha") if v]))
+CLIENTS = {
+    v: genai.Client(api_key=GEMINI_KEY, http_options=types.HttpOptions(api_version=v))
+    for v in API_VERSIONS
+}
+COMBOS = [(v, m) for v in API_VERSIONS for m in MODELS]
 STATS = {"mic_packets": 0, "gemini_audio": 0}
 
 LIVE_CONFIG = types.LiveConnectConfig(
@@ -184,11 +191,11 @@ class VoiceSession:
         print("[3] listening started")
         while self.vc.is_connected():
             try:
-                model = MODELS[self.model_idx % len(MODELS)]
-                print(f"[4] connecting to Gemini Live, model={model}")
-                async with client.aio.live.connect(model=model, config=LIVE_CONFIG) as session:
+                version, model = COMBOS[self.model_idx % len(COMBOS)]
+                print(f"[4] connecting to Gemini Live, model={model}, api={version}")
+                async with CLIENTS[version].aio.live.connect(model=model, config=LIVE_CONFIG) as session:
                     self.connected_ok = True
-                    print(f"[5] Gemini Live session started with {model}")
+                    print(f"[5] Gemini Live session started with {model} ({version})")
                     await session.send_realtime_input(
                         text="رحب بالمستخدم بجملة قصيرة بلهجة عراقية وكله انك جاهز."
                     )
@@ -202,9 +209,9 @@ class VoiceSession:
                 print("Live session ended:", repr(e)[:300])
                 if not self.connected_ok:
                     self.model_idx += 1  # جرب الموديل التالي
-                    print("-> trying next model")
+                    print("-> trying next model/api version")
                 self.player.clear()
-                await asyncio.sleep(3)
+                await asyncio.sleep(1)
         print("[6] voice client disconnected, session loop ended")
 
     async def stats_loop(self):
