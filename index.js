@@ -57,6 +57,12 @@ const SYSTEM_PROMPT =
   "لا تستخدم إيموجي ولا رموز ولا قوائم ولا markdown. " +
   "ترد على كل شخص باسمه وتتعامل وياه حسب اللي تعرفه عنه. " +
   "لديك ذاكرة ذكية تتعلم منها تلقائياً: تستخرج معلومات ثابتة (العمر، المدينة، العمل، الهوايات)، تفضيلات (يحب/ما يحب)، وحقائق من المحادثة. " +
+  "تتعامل مع كل الأوامر طبيعياً بالحوار: " +
+  "- إذا طلبوا منك تخرج/تنزل/تطلع من الروم: ودّعهم بجملة قصيرة وأضف [[خروج]] في النهاية. " +
+  "- إذا سألوك 'شنو تعرف عني' أو 'شسمك' أو 'ذاكرتي': رد طبيعياً بما تعرفه عنهم من السياق. " +
+  "- إذا طلبوا تمسح الذاكرة: رد طبيعياً وأضف [[حفظ: مسح الذاكرة]] في النهاية. " +
+  "- إذا طلبوا ملخص المحادثات: رد طبيعياً بالملخص من السياق. " +
+  "- لأي أمر أو طلب: رد تأكيد طبيعي (مثل 'حاضر'، 'أمرك'، 'طيب'، 'ماشي') ثم نفذ. " +
   "إذا ذكر الشخص معلومة ثابتة مهمة وأردت تأكيد حفظها، أضف بآخر ردك سطر بهذا الشكل بالضبط: [[حفظ: المعلومة]] وبدون ما تقراه بالرد. " +
   "إذا ناداك المتكلم أو طلب منك إنك أنت تنزل أو تطلع أو تغادر الروم الصوتي، ودّعه بجملة قصيرة وأضف بآخر ردك: [[خروج]] بدون ما تقراها (أما إذا هو يودعك لأنه هو طالع فلا تضيفها).";
 
@@ -588,10 +594,10 @@ async function think(session, text, person) {
   }
   person.facts = person.facts.slice(0, 50);
   
-  const leave = /\[\[\s*خروج\s*\]\]/.test(reply);
+  // لا نتعامل مع [[خروج]] هنا - يتم كشفها في handleUtteranceInternal
   reply = reply.replace(/\[\[[^\]]*\]\]/g, "").trim();
   if (!reply) {
-    reply = leave ? `تدلل ${person.name}، بالسلامة!` : `سمعتك ${person.name}، بس ما طلع عندي رد هالمرة.`;
+    reply = `سمعتك ${person.name}، بس ما طلع عندي رد هالمرة.`;
   }
   
   session.history.push({ role: "assistant", content: reply });
@@ -601,7 +607,7 @@ async function think(session, text, person) {
   updateConversationSummary(session, person).catch(e => console.log(`bg summary error: ${e.message}`));
   
   savePeople();
-  return { reply, leave };
+  return { reply };
 }
 
 async function speak(session, text) {
@@ -704,85 +710,22 @@ async function handleUtteranceInternal(session, pcm, userId) {
     const person = await getPerson(session, userId);
     person.talks++;
     console.log(`[DEBUG] processing for person: ${person.name}, talks: ${person.talks}`);
-    // أمر صوتي لمغادرة الروم: "يا بوت انزل" / "بوت اطلع" / "انزل من الروم"
-    if (isLeaveCommand(session, text)) {
+    
+    // كشف أمر الخروج للـ destroySession، لكن الرد يجيه من الـ AI
+    const leave = isLeaveCommand(session, text);
+    if (leave) {
       console.log(`voice leave requested by ${person.name}: ${text}`);
-      const confirmation = getRandomConfirmation();
-      await speakConfirmation(session, confirmation);
-      savePeople();
-      const bye = `تدلل ${person.name}، بالسلامة!`;
-      await post(session, `🎤 ${person.name}: ${text}\n👋 ${bye}`);
-      try { if (session.active) await speak(session, bye); }
-      catch (e) { console.log(`TTS error on leave: ${e.message}`); }
-      await destroySession(session.guild.id);
-      return;
-    }
-    // أوامر صوتية للذاكرة
-    const MEMORY_INFO_RE = /(?:شنو|شسم|شلون|وين)\s+(?:تعرف|تحفظ|عندك)\s+(?:عني|علي|معلوماتي|ذاكرتي)/i;
-    const MEMORY_CLEAR_RE = /(?:امسح|احذف|نظف|صفّر|صفر)\s+(?:ذاكرتي|معلوماتي|تحفظ عني|تعرف عني)/i;
-    const MEMORY_SUMMARY_RE = /(?:ملخص|خلاصة)\s+(?:محادثات|كلام|حوار)/i;
-    
-    if (MEMORY_INFO_RE.test(text)) {
-      const confirmation = getRandomConfirmation();
-      await speakConfirmation(session, confirmation);
-      const facts = person.facts?.slice(0, 10).map(f => f.text) || [];
-      const profile = person.profile || {};
-      const prefs = person.preferences || { likes: [], dislikes: [] };
-      const summary = person.conversationSummary || "";
-      
-      let reply = `شنو أعرف عنك يا ${person.name}:\n`;
-      if (Object.keys(profile).length) {
-        reply += `\n📋 بروفايلك:`;
-        if (profile.age) reply += `\n• العمر: ${profile.age}`;
-        if (profile.city) reply += `\n• المدينة: ${profile.city}`;
-        if (profile.job) reply += `\n• الشغل/الدراسة: ${profile.job}`;
-        if (profile.hobbies?.length) reply += `\n• الهوايات: ${profile.hobbies.join("، ")}`;
-        if (profile.dialect) reply += `\n• اللهجة: ${profile.dialect}`;
-      }
-      if (prefs.likes?.length) reply += `\n\n❤️ تحب: ${prefs.likes.join("، ")}`;
-      if (prefs.dislikes?.length) reply += `\n\n💔 ما تحب: ${prefs.dislikes.join("، ")}`;
-      if (facts.length) reply += `\n\n🧠 حقائق (${facts.length}): ${facts.join("؛ ")}`;
-      if (summary) reply += `\n\n📝 ملخص محادثات: ${summary}`;
-      if (!Object.keys(profile).length && !prefs.likes?.length && !facts.length && !summary) {
-        reply = `ما أعرف عنك شي بعد يا ${person.name}، احچي وأنا أتعلم!`;
-      }
-      await post(session, `🎤 ${person.name}: ${text}\n🤖 ${reply}`);
-      if (session.active) await speak(session, reply);
-      return;
     }
     
-    if (MEMORY_CLEAR_RE.test(text)) {
-      // امسح الذاكرة ما عدا الاسم
-      const confirmation = getRandomConfirmation();
-      await speakConfirmation(session, confirmation);
-      const oldName = person.name;
-      people[userId] = emptyPerson(userId);
-      people[userId].name = oldName;
-      savePeople();
-      const reply = `تمسحت ذاكرتك يا ${person.name}، صرت كأني أشوفك أول مرة!`;
-      await post(session, `🎤 ${person.name}: ${text}\n🤖 ${reply}`);
-      if (session.active) await speak(session, reply);
-      return;
-    }
-    
-    if (MEMORY_SUMMARY_RE.test(text)) {
-      const confirmation = getRandomConfirmation();
-      await speakConfirmation(session, confirmation);
-      const summary = person.conversationSummary || "ماكو ملخص بعد، نحتاج محادثات أكثر.";
-      const reply = `ملخص محادثاتنا: ${summary}`;
-      await post(session, `🎤 ${person.name}: ${text}\n🤖 ${reply}`);
-      if (session.active) await speak(session, reply);
-      return;
-    }
-    
-    let reply, leave = false;
+    let reply;
     try {
       console.log(`[DEBUG] calling think()...`);
-      ({ reply, leave } = await think(session, text, person));
+      ({ reply } = await think(session, text, person));
       console.log(`[DEBUG] think() returned: reply="${reply}", leave=${leave}`);
     } catch (e) {
       console.log(`[DEBUG] LLM error: ${e.message}`, e.stack);
-      return post(session, `🎤 سمعت: ${text}\n⚠️ خطأ بالرد: ${shortError(e)}`);
+      // في حالة خطأ، نرد طبيعياً بالخطأ
+      reply = `صار خطأ، جرب تاني`;
     }
     console.log(`[DEBUG] replied: "${reply}"${leave ? " [leaving]" : ""}`);
     await post(session, `🎤 ${person.name}: ${text}\n${leave ? "👋" : "🤖"} ${reply}`);
@@ -794,7 +737,6 @@ async function handleUtteranceInternal(session, pcm, userId) {
       }
     } catch (e) {
       console.log(`[DEBUG] TTS error: ${e.message}`, e.stack);
-      if (!leave) await post(session, `⚠️ فشل الرد الصوتي: ${shortError(e)}`);
     }
     if (leave) await destroySession(session.guild.id);
   } catch (e) {
