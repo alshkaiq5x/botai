@@ -1220,8 +1220,7 @@ class Bot(discord.Client):
         self.session_objs: dict[int, VoiceSession] = {}
 
     async def setup_hook(self):
-        cmds = await self.tree.sync()
-        print(f"Synced {len(cmds)} global slash commands")
+        pass
 
     async def on_ready(self):
         print(f"Logged in as {self.user}")
@@ -1232,6 +1231,12 @@ class Bot(discord.Client):
                 print(f"Synced {len(synced)} commands to guild: {guild.name} ({guild.id})")
             except Exception as e:
                 print(f"Guild sync error ({guild.name}):", repr(e))
+        # مسح النسخة العالمية حتى ما تظهر الأوامر مكررة مرتين
+        try:
+            await self.http.bulk_upsert_global_commands(self.user.id, [])
+            print("Cleared duplicate global slash commands")
+        except Exception as e:
+            print("Global clear error:", repr(e))
 
 
 bot = Bot()
