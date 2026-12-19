@@ -3,6 +3,7 @@ import time
 import asyncio
 import threading
 import traceback
+import glob
 
 import numpy as np
 import discord
@@ -28,6 +29,31 @@ if WAKE_WORD:
         f" لا تجاوب ابداً الا اذا المتكلم ناداك باسم ({WAKE_WORD}). "
         "اذا ما ناداك، لا تقول شي."
     )
+
+def ensure_opus():
+    """تحميل libopus يدوياً لأن discord.py ما يلقاه تلقائياً على Railway."""
+    if discord.opus.is_loaded():
+        return
+    candidates = ["libopus.so.0", "libopus.so", "opus"]
+    for pattern in (
+        "/usr/lib/**/libopus.so*",
+        "/lib/**/libopus.so*",
+        "/usr/local/lib/**/libopus.so*",
+        "/nix/store/*/lib/libopus.so*",
+    ):
+        candidates += glob.glob(pattern, recursive=True)
+    for name in candidates:
+        try:
+            discord.opus.load_opus(name)
+            if discord.opus.is_loaded():
+                print("Opus loaded from:", name)
+                return
+        except Exception:
+            continue
+    print("!!! Could NOT load opus. Tried:", candidates)
+
+
+ensure_opus()
 
 client = genai.Client(api_key=GEMINI_KEY)
 STATS = {"mic_packets": 0, "gemini_audio": 0}
