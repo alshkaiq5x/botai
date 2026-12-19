@@ -111,6 +111,17 @@ function botNames(session) {
   }
   return [...set];
 }
+// التحقق إذا كان النص ينادي البوت باسمه
+function isBotCalled(session, text) {
+  const t = normAr(text);
+  if (!t) return false;
+  const names = botNames(session);
+  if (!names.length) return false;
+  // نبحث عن أي اسم من أسماء البوت في النص (كلمة كاملة أو جزء من كلمة)
+  const nameRegex = new RegExp(`(^|\\s)(${names.join("|")})($|\\s)`, "i");
+  return nameRegex.test(t);
+}
+
 function isLeaveCommand(session, text) {
   const t = normAr(text);
   if (!t) return false;
@@ -430,6 +441,11 @@ async function handleUtterance(session, pcm, userId) {
       return;
     }
     console.log(`heard: ${text}`);
+    // تجاهل الكلام ما لم يكن مناداة للبوت
+    if (!isBotCalled(session, text)) {
+      console.log(`ignored: bot not called in "${text}"`);
+      return;
+    }
     const person = await getPerson(session, userId);
     person.talks++;
     // أمر صوتي لمغادرة الروم: "يا بوت انزل" / "بوت اطلع" / "انزل من الروم"
