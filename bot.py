@@ -94,8 +94,8 @@ LISTEN_ALL = os.getenv("LISTEN_ALL", "1") == "1"  # 1 = يسمع كل من با�
 CONVO_TIMEOUT = float(os.getenv("CONVO_TIMEOUT", "15"))  # ثواني السكوت قبل إغلاق المحادثة
 
 SYSTEM = (
-    "انت مساعد صوتي ذكي مثل أليكسا داخل روم صوتي بدسكورد. "
-    "جاوب بلهجة عراقية عفوية وقصيرة (جملة او جملتين) وبصوت طبيعي. "
+    "انت علشكا، صديق ذكي وعفوي تتكلم مثل بشر حقيقي داخل روم صوتي بدسكورد. "
+    "جاوب بلهجة عراقية طبيعية، ذكية، ومختصرة (جملة او جملتين) وبأسلوب بشري غير روبوتي. "
     "لا تقرأ رموز او ايموجي. اذا انقاطعت اسكت فوراً. "
     "اذا سألك احد عن اسم الروم الصوتي او السيرفر او منو الموجودين بالروم او منو دا يحجي الآن، "
     "استدعِ الأداة get_room_info حتى تعطيهم المعلومة المحدثة بالضبط. "
@@ -106,10 +106,12 @@ if WAKE_WORD:
     SYSTEM += (
         f" اسمك هو ({WAKE_WORD}) وممكن ينادوك ({WAKE_WORD}، يا {WAKE_WORD}، هاي {WAKE_WORD}، الشكا، علشكة، الشكة، عشكا، شكا). "
         "اذا سألك احد عن اسمك كول اسمي " + WAKE_WORD + ". "
-        "تعمل بنظام محادثة مثل أليكسا: "
+        "تعمل بذكاء مثل بشر حقيقي بالروم مع نظام أليكسا: "
         f"1) في وضع الانتظار: لا تتكلم ولا ترد ولا تصدر اي صوت ابداً الا اذا ناداك شخص باسمك ({WAKE_WORD}). "
         "اذا الناس يحجون بيناتهم بدون ما ينادوك، ابقى ساكت تماماً. "
-        f"2) بمجرد ما يناديك اي شخص باسمك ({WAKE_WORD}) (مثلاً: هاي {WAKE_WORD})، افتح معه محادثة مركزة ورد عليه باسمه وانتظر رده وكمّل المحادثة معه بشكل طبيعي بدون ما يحتاج يعيد اسمك."
+        f"2) بمجرد ما يناديك شخص باسمك ({WAKE_WORD})، افتح محادثة وياه وتكلم معه بشكل طبيعي بدون ما يحتاج يعيد اسمك. "
+        f"3) اذا أكثر من شخص ناداك باسمك ({WAKE_WORD}) او انضم للحديث معك، تفاعل وياهم كلهم بذكاء مثل بشر حقيقي قاعد ويا أصدقائه — "
+        "تجاوب كل واحد على كلامه وتميّز بينهم بلطف وعفوية، واذا صار كلام جانبي مو موجّه الك لا تقاطعهم."
     )
 
 
@@ -310,11 +312,7 @@ class GeminiSink(voice_recv.AudioSink):
     def write(self, user, data):
         if user is None or getattr(user, "bot", False):
             return
-        active = self.voice_session.active_user_id
-        if self.voice_session.convo_open and active is not None:
-            if user.id != active:
-                return  # مركّز على الشخص اللي ناداه فقط
-        elif not LISTEN_ALL and user.id != self.owner_id:
+        if not LISTEN_ALL and user.id != self.owner_id:
             return
         STATS["mic_packets"] += 1
         a = np.frombuffer(data.pcm, dtype=np.int16)
@@ -325,7 +323,9 @@ class GeminiSink(voice_recv.AudioSink):
         energy = float(np.abs(mono).mean())
         if energy > 150.0:
             self.voice_session.note_speaker(user, energy)
-            if self.voice_session.convo_open:
+            if self.voice_session.convo_open and (
+                not self.voice_session.active_users or user.id in self.voice_session.active_users
+            ):
                 self.voice_session.touch_activity()
         out = mono.astype(np.int16).tobytes()
         self.loop.call_soon_threadsafe(self.queue.put_nowait, out)
@@ -344,8 +344,7 @@ class VoiceSession:
         self.connected_ok = False
         self.greeted = False
         self.convo_open: bool = False
-        self.active_user_id: int | None = None
-        self.active_user_name: str = ""
+        self.active_users: dict[int, str] = {}
         self.allow_greeting_audio: bool = False
         self.pending_audio: list[bytes] = []
         self.recent_input_text: str = ""
@@ -401,14 +400,19 @@ class VoiceSession:
         self.last_activity = time.monotonic()
 
     def open_convo(self, reason: str):
-        if not WAKE_WORD or self.convo_open:
+        if not WAKE_WORD:
             return
         uid, name = self._pick_caller()
-        self.convo_open = True
-        self.active_user_id = uid
-        self.active_user_name = name
         self.last_activity = time.monotonic()
-        print(f"[محادثة] فتحت محادثة مركزة مع {name or '?'} ({uid}) [{reason}]")
+        if uid is not None:
+            is_new = uid not in self.active_users
+            self.active_users[uid] = name
+            if self.convo_open and is_new:
+                print(f"[محادثة] انضم {name} ({uid}) للمحادثة -> المشاركون: {list(self.active_users.values())}")
+        if self.convo_open:
+            return
+        self.convo_open = True
+        print(f"[محادثة] فتحت محادثة مع {name or '?'} ({uid}) [{reason}]")
         if self.pending_audio:
             for chunk in self.pending_audio:
                 self._play_audio(chunk)
@@ -459,7 +463,8 @@ class VoiceSession:
             "channel_name": ch.name if ch else "غير معروف",
             "members_count": len(members),
             "members": members,
-            "current_speaker": self.active_user_name or self.last_speaker_name or "غير معروف",
+            "conversation_participants": list(self.active_users.values()),
+            "current_speaker": self.last_speaker_name or "غير معروف",
         }
 
     def _room_context_text(self) -> str:
@@ -553,12 +558,11 @@ class VoiceSession:
                 continue
             if time.monotonic() - self.last_activity >= CONVO_TIMEOUT:
                 print(
-                    f"[محادثة] أغلقت المحادثة مع {self.active_user_name or '?'} "
+                    f"[محادثة] أغلقت المحادثة ({list(self.active_users.values())}) "
                     f"بسبب السكوت ({CONVO_TIMEOUT:.0f}ث) -> رجعت لوضع الانتظار"
                 )
                 self.convo_open = False
-                self.active_user_id = None
-                self.active_user_name = ""
+                self.active_users.clear()
                 self.last_speaker_id = None
                 self.last_speaker_name = ""
                 raise _ConvoClosed()
