@@ -27,6 +27,53 @@ except Exception as e:
     voice_recv_dave = None
     print("!!! DAVE patch NOT installed:", repr(e))
 
+
+def patch_discord_dave_transitions():
+    """إصلاح توافق discord.py 2.7.1 مع davey 0.2.x (Issue #10557): تطبيق prepare_transition و execute_transition."""
+    try:
+        from discord.gateway import DiscordVoiceWebSocket
+        from discord.voice_state import VoiceConnectionState
+
+        if getattr(VoiceConnectionState, "_dave02_patched", False):
+            return
+
+        _orig_send_ready = DiscordVoiceWebSocket.send_transition_ready
+        _orig_exec = VoiceConnectionState._execute_transition
+
+        async def _patched_send_ready(self, transition_id: int):
+            state = getattr(self, "_connection", None)
+            ds = getattr(state, "dave_session", None)
+            if ds is not None and hasattr(ds, "prepare_transition"):
+                proto = state.dave_pending_transitions.get(transition_id, state.dave_protocol_version or 1)
+                try:
+                    ds.prepare_transition(transition_id, proto)
+                except Exception as e:
+                    print(f"[dave-patch] prepare_transition({transition_id}, {proto}) err: {e!r}")
+            return await _orig_send_ready(self, transition_id)
+
+        async def _patched_exec(self, transition_id: int):
+            ds = getattr(self, "dave_session", None)
+            proto = self.dave_pending_transitions.get(transition_id, self.dave_protocol_version or 1)
+            res = await _orig_exec(self, transition_id)
+            if ds is not None and hasattr(ds, "execute_transition"):
+                try:
+                    if transition_id == 0 and hasattr(ds, "prepare_transition"):
+                        ds.prepare_transition(0, proto)
+                    ds.execute_transition(transition_id)
+                except Exception as e:
+                    print(f"[dave-patch] execute_transition({transition_id}) err: {e!r}")
+            return res
+
+        DiscordVoiceWebSocket.send_transition_ready = _patched_send_ready
+        VoiceConnectionState._execute_transition = _patched_exec
+        VoiceConnectionState._dave02_patched = True
+        print("DAVE 0.2.x transition patch installed")
+    except Exception as e:
+        print("!!! DAVE 0.2.x transition patch failed:", repr(e))
+
+
+patch_discord_dave_transitions()
+
 import logging
 
 logging.getLogger("discord.ext.voice_recv.reader").setLevel(logging.WARNING)
@@ -199,8 +246,22 @@ class VoiceSession:
             print("!!! VoiceSession crashed:")
             traceback.print_exc()
 
+    def _ensure_dave_ready(self):
+        conn = getattr(self.vc, "_connection", None)
+        ds = getattr(conn, "dave_session", None)
+        if ds is not None and not getattr(ds, "ready", True) and getattr(ds, "epoch", 0) >= 1:
+            if hasattr(ds, "prepare_transition") and hasattr(ds, "execute_transition"):
+                proto = getattr(conn, "dave_protocol_version", None) or 1
+                try:
+                    ds.prepare_transition(0, proto)
+                    ds.execute_transition(0)
+                    print(f"[dave-patch] forced initial transition -> ready={ds.ready}")
+                except Exception as e:
+                    print(f"[dave-patch] forced transition err: {e!r}")
+
     async def _run(self):
         loop = asyncio.get_running_loop()
+        self._ensure_dave_ready()
         print("[1] starting session, connected =", self.vc.is_connected())
         print("[2] playback will start when Gemini speaks")
         sink = GeminiSink(loop, self.queue, self.owner_id)
@@ -237,6 +298,7 @@ class VoiceSession:
     async def stats_loop(self):
         while True:
             await asyncio.sleep(5)
+            self._ensure_dave_ready()
             parts = [f"mic_packets={STATS['mic_packets']}", f"gemini_audio_chunks={STATS['gemini_audio']}"]
             try:
                 conn = getattr(self.vc, "_connection", None)
