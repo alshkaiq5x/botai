@@ -41,6 +41,10 @@ const MIN_RMS = 180;          // متوسط المقطع
 const FRAME_RMS = 400;        // إطار واحد يُعد كلام          // أقل من هذا = صمت/ضجيج
 const MIN_LOUD_FRAMES = 8;    // أقل عدد إطارات كلام فعلي (~160ms) لتجنب استهلاك الحد على طقات المايك
 const RATE = 48000, CHANNELS = 2;
+
+// وضع المتابعة (Follow-up mode) بأسلوب "هاي الكسا"
+const FOLLOW_UP_INITIAL_MS = 10_000;  // مدة أولية بعد كلمة التنبيه (10 ثواني)
+const FOLLOW_UP_EXTEND_MS = 8_000;    // تمديد بعد كل أمر في وضع المتابعة (8 ثواني)
 const SYSTEM_PROMPT =
   "أنت بوت صوتي بديسكورد. احچي باللهجة العراقية بشكل ودود وطبيعي. " +
   "خلي ردودك قصيرة جداً (جملة أو جملتين) لأنها تنقرا بالصوت. " +
@@ -128,7 +132,10 @@ function normAr(s) {
 function escRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
 function botNames(session) {
   const raw = [
+    // كلمات تنبيه بأسلوب "هاي الكسا"
+    "هاي بوت", "هلا بوت", "أهلا بوت", "مرحبا بوت",
     "بوت", "البوت", "بوتي", "يابوت", "يبوت", "روبوت",
+    // الاسم الفعلي للبوت
     client.user?.username,
     client.user?.globalName,
     session.guild.members.me?.displayName,
@@ -152,7 +159,20 @@ function isBotCalled(session, text) {
   if (!names.length) return false;
   // نبحث عن أي اسم من أسماء البوت في النص (كلمة كاملة أو جزء من كلمة)
   const nameRegex = new RegExp(`(^|\\s)(${names.join("|")})($|\\s)`, "i");
-  return nameRegex.test(t);
+  const called = nameRegex.test(t);
+  
+  // تفعيل وضع المتابعة (Follow-up mode) عند المناداة
+  if (called) {
+    session.followUpUntil = Date.now() + FOLLOW_UP_INITIAL_MS;
+    console.log(`[DEBUG] Wake word detected! Follow-up mode activated for ${FOLLOW_UP_INITIAL_MS/1000}s`);
+  }
+  
+  return called;
+}
+
+// فحص إذا كنا في وضع المتابعة (بعد المناداة مباشرة)
+function isInFollowUpMode(session) {
+  return session.followUpUntil && Date.now() < session.followUpUntil;
 }
 
 function isLeaveCommand(session, text) {
@@ -578,14 +598,18 @@ async function think(session, text, person) {
 }
 
 async function speak(session, text) {
+  console.log(`[DEBUG] speak() starting: "${text.slice(0, 50)}..."`);
   stopMusic(session);
   const tts = new MsEdgeTTS();
   await tts.setMetadata(TTS_VOICE, OUTPUT_FORMAT.WEBM_24KHZ_16BIT_MONO_OPUS);
   const { audioStream } = tts.toStream(text);
   const resource = createAudioResource(audioStream, { inputType: StreamType.WebmOpus });
   session.player.play(resource);
+  console.log(`[DEBUG] speak() waiting for Playing...`);
   await entersState(session.player, AudioPlayerStatus.Playing, 10_000);
+  console.log(`[DEBUG] speak() playing, waiting for Idle...`);
   await entersState(session.player, AudioPlayerStatus.Idle, 120_000);
+  console.log(`[DEBUG] speak() done`);
 }
 
 async function post(session, text) {
@@ -596,13 +620,28 @@ async function post(session, text) {
 async function handleUtterance(session, pcm, userId) {
   session.busy = true;
   try {
+    const duration = (pcm.length / (RATE * CHANNELS * 2)).toFixed(1);
     const level = rms(pcm);
-    console.log(`utterance user=${userId} ${(pcm.length / (RATE * CHANNELS * 2)).toFixed(1)}s rms=${level.toFixed(0)}`);
-    if (level < MIN_RMS) return;
+    console.log(`[DEBUG] utterance user=${userId} dur=${duration}s rms=${level.toFixed(0)} MIN_RMS=${MIN_RMS} MIN_SEC=${MIN_SECONDS} MAX_SEC=${MAX_SECONDS}`);
+    if (level < MIN_RMS) {
+      console.log(`[DEBUG] rejected: low RMS (${level.toFixed(0)} < ${MIN_RMS})`);
+      return;
+    }
+    if (duration < MIN_SECONDS) {
+      console.log(`[DEBUG] rejected: too short (${duration}s < ${MIN_SECONDS}s)`);
+      return;
+    }
+    if (duration > MAX_SECONDS) {
+      console.log(`[DEBUG] rejected: too long (${duration}s > ${MAX_SECONDS}s)`);
+      return;
+    }
     let text;
     try {
+      console.log(`[DEBUG] sending to STT...`);
       text = await transcribe(pcm);
+      console.log(`[DEBUG] STT result: "${text}"`);
     } catch (e) {
+      console.log(`[DEBUG] STT error: ${e.message}`, e.stack);
       if (e.code === "STT_RATE_LIMIT") {
         const now = Date.now();
         if (now >= (session.rateNoticeUntil || 0)) {
@@ -614,17 +653,26 @@ async function handleUtterance(session, pcm, userId) {
       throw e;
     }
     if (text.length < 2 || HALLUCINATIONS.some((h) => text.includes(h))) {
-      console.log(`ignored suspicious transcript: ${JSON.stringify(text)}`);
+      console.log(`[DEBUG] ignored suspicious transcript: ${JSON.stringify(text)}`);
       return;
     }
-    console.log(`heard: ${text}`);
-    // تجاهل الكلام ما لم يكن مناداة للبوت
-    if (!isBotCalled(session, text)) {
-      console.log(`ignored: bot not called in "${text}"`);
+    console.log(`[DEBUG] heard: "${text}"`);
+    // فحص المناداة أو وضع المتابعة
+    const called = isBotCalled(session, text);
+    const followUp = isInFollowUpMode(session);
+    console.log(`[DEBUG] isBotCalled: ${called}, followUpMode: ${followUp}`, { botNames: botNames(session), normText: normAr(text) });
+    if (!called && !followUp) {
+      console.log(`[DEBUG] ignored: bot not called and not in follow-up mode`);
       return;
+    }
+    if (followUp && !called) {
+      console.log(`[DEBUG] Follow-up mode: accepting command without wake word`);
+      // تمديد وضع المتابعة لأمر آخر
+      session.followUpUntil = Date.now() + FOLLOW_UP_EXTEND_MS;
     }
     const person = await getPerson(session, userId);
     person.talks++;
+    console.log(`[DEBUG] processing for person: ${person.name}, talks: ${person.talks}`);
     // أمر صوتي لمغادرة الروم: "يا بوت انزل" / "بوت اطلع" / "انزل من الروم"
     if (isLeaveCommand(session, text)) {
       console.log(`voice leave requested by ${person.name}: ${text}`);
@@ -702,18 +750,29 @@ async function handleUtterance(session, pcm, userId) {
       return;
     }
     
-    if (session.music) return; // أثناء الأغنية: فقط أوامر شغل/وكف/انزل/ذاكرة
+    if (session.music) {
+      console.log(`[DEBUG] music playing, ignoring non-music command`);
+      return; // أثناء الأغنية: فقط أوامر شغل/وكف/انزل/ذاكرة
+    }
     let reply, leave = false;
-    try { ({ reply, leave } = await think(session, text, person)); }
-    catch (e) {
-      console.log(`LLM error: ${e.message}`);
+    try {
+      console.log(`[DEBUG] calling think()...`);
+      ({ reply, leave } = await think(session, text, person));
+      console.log(`[DEBUG] think() returned: reply="${reply}", leave=${leave}`);
+    } catch (e) {
+      console.log(`[DEBUG] LLM error: ${e.message}`, e.stack);
       return post(session, `🎤 سمعت: ${text}\n⚠️ خطأ بالرد: ${shortError(e)}`);
     }
-    console.log(`replied: ${reply}${leave ? " [leaving]" : ""}`);
+    console.log(`[DEBUG] replied: "${reply}"${leave ? " [leaving]" : ""}`);
     await post(session, `🎤 ${person.name}: ${text}\n${leave ? "👋" : "🤖"} ${reply}`);
-    try { if (session.active && reply) await speak(session, reply); }
-    catch (e) {
-      console.log(`TTS error: ${e.message}`);
+    try { 
+      if (session.active && reply) {
+        console.log(`[DEBUG] calling speak()...`);
+        await speak(session, reply);
+        console.log(`[DEBUG] speak() done`);
+      }
+    } catch (e) {
+      console.log(`[DEBUG] TTS error: ${e.message}`, e.stack);
       if (!leave) await post(session, `⚠️ فشل الرد الصوتي: ${shortError(e)}`);
     }
     if (leave) await destroySession(session.guild.id);
@@ -728,12 +787,13 @@ async function handleUtterance(session, pcm, userId) {
 function listen(session) {
   const { receiver } = session.connection;
   receiver.speaking.on("start", (userId) => {
+    console.log(`[DEBUG] speaking start: userId=${userId}, busy=${session.busy}, listening=${session.listening.has(userId)}`);
     if (session.busy || session.listening.has(userId)) return;
     if (userId === client.user.id) return;
     session.listening.add(userId);
     if (!session.seen.has(userId)) {
       session.seen.add(userId);
-      console.log(`receiving audio from ${userId}`);
+      console.log(`[DEBUG] first time receiving audio from ${userId}`);
     }
     const opus = receiver.subscribe(userId, {
       end: { behavior: EndBehaviorType.AfterSilence, duration: SILENCE_MS },
@@ -764,17 +824,22 @@ function listen(session) {
       finished = true;
       session.listening.delete(userId); // لازم دايماً، وإلا المستخدم يعلق للأبد
       const pcm = Buffer.concat(chunks);
+      const duration = (pcm.length / (RATE * CHANNELS * 2)).toFixed(1);
+      console.log(`[DEBUG] finish: started=${started}, loudFrames=${loudFrames}, duration=${duration}s, active=${session.active}, busy=${session.busy}, MIN_LOUD_FRAMES=${MIN_LOUD_FRAMES}`);
       if (started && loudFrames >= MIN_LOUD_FRAMES && session.active && !session.busy && pcm.length >= RATE * CHANNELS * 2 * MIN_SECONDS) {
+        console.log(`[DEBUG] calling handleUtterance...`);
         handleUtterance(session, pcm, userId);
+      } else {
+        console.log(`[DEBUG] NOT calling handleUtterance - conditions not met`);
       }
     };
     decoder.once("end", finish);
     decoder.once("error", (e) => {
-      console.log(`decode error: ${e.message}`);
+      console.log(`[DEBUG] decode error: ${e.message}`);
       try { opus.unpipe(decoder); opus.destroy(); } catch {}
       finish();
     });
-    opus.once("error", (e) => { console.log(`stream error: ${e.message}`); finish(); });
+    opus.once("error", (e) => { console.log(`[DEBUG] stream error: ${e.message}`); finish(); });
     opus.pipe(decoder);
   });
 }
@@ -814,6 +879,7 @@ async function join(interaction) {
       connection, player, channel: interaction.channel, history: [],
       guild: channel.guild, channelId: channel.id, music: null,
       busy: false, active: true, listening: new Set(), seen: new Set(),
+      followUpUntil: 0, // timestamp لانتهاء وضع المتابعة
     };
     sessions.set(interaction.guildId, session);
     connection.on(VoiceConnectionStatus.Disconnected, async () => {
