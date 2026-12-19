@@ -19,8 +19,8 @@ const TTS_VOICE = process.env.TTS_VOICE || "ar-IQ-BasselNeural"; // أو ar-IQ-R
 // ===== Google AI Studio (Gemini API) =====
 const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 // تفريغ صوتي: gemini-transcribe-1 (مجاني: 30 طلب/دقيقة، 300 طلب/يوم)
-// اختياري STT_LANG_CODES مثل ar-EG؛ إذا فارغ يتعرف على اللهجة/اللغة تلقائياً
-const STT_LANG_CODES = (process.env.STT_LANG_CODES || "").split(",").map((s) => s.trim()).filter(Boolean);
+// كود اللغة العراقية: ar-IQ (يمكن تغييره عبر متغير البيئة STT_LANG_CODES)
+const STT_LANG_CODES = (process.env.STT_LANG_CODES || "ar-IQ").split(",").map((s) => s.trim()).filter(Boolean);
 const STT_MODELS = [...new Set([
   process.env.STT_MODEL || "gemini-transcribe-1",
   ...(process.env.STT_FALLBACK_MODELS || "gemini-3.5-transcribe").split(",").map((s) => s.trim()),
