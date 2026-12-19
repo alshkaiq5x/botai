@@ -45,6 +45,38 @@ const RATE = 48000, CHANNELS = 2;
 // وضع المتابعة (Follow-up mode) بأسلوب "هاي الكسا"
 const FOLLOW_UP_INITIAL_MS = 10_000;  // مدة أولية بعد كلمة التنبيه (10 ثواني)
 const FOLLOW_UP_EXTEND_MS = 8_000;    // تمديد بعد كل أمر في وضع المتابعة (8 ثواني)
+
+// تأكيدات صوتية فورية بأسلوب الكسا
+const CONFIRMATIONS = [
+  "حاضر", "تمام", "أمرك", "وكو", "طيب", "ماشي", "بشر", "إن شاء الله"
+];
+let lastConfirmationIndex = -1;
+function getRandomConfirmation() {
+  // تجنب تكرار نفس التأكيد مرتين متتاليين
+  let idx;
+  do {
+    idx = Math.floor(Math.random() * CONFIRMATIONS.length);
+  } while (idx === lastConfirmationIndex && CONFIRMATIONS.length > 1);
+  lastConfirmationIndex = idx;
+  return CONFIRMATIONS[idx];
+}
+
+// نطق تأكيد سريع (بدون انتظار طويل)
+async function speakConfirmation(session, text) {
+  if (!session.active) return;
+  try {
+    const tts = new MsEdgeTTS();
+    await tts.setMetadata(TTS_VOICE, OUTPUT_FORMAT.WEBM_24KHZ_16BIT_MONO_OPUS);
+    const { audioStream } = tts.toStream(text);
+    const resource = createAudioResource(audioStream, { inputType: StreamType.WebmOpus });
+    session.player.play(resource);
+    await entersState(session.player, AudioPlayerStatus.Playing, 5_000);
+    await entersState(session.player, AudioPlayerStatus.Idle, 5_000);
+  } catch (e) {
+    console.log(`confirmation TTS error: ${e.message}`);
+  }
+}
+
 const SYSTEM_PROMPT =
   "أنت بوت صوتي بديسكورد. احچي باللهجة العراقية بشكل ودود وطبيعي. " +
   "خلي ردودك قصيرة جداً (جملة أو جملتين) لأنها تنقرا بالصوت. " +
@@ -676,6 +708,8 @@ async function handleUtterance(session, pcm, userId) {
     // أمر صوتي لمغادرة الروم: "يا بوت انزل" / "بوت اطلع" / "انزل من الروم"
     if (isLeaveCommand(session, text)) {
       console.log(`voice leave requested by ${person.name}: ${text}`);
+      const confirmation = getRandomConfirmation();
+      await speakConfirmation(session, confirmation);
       savePeople();
       stopMusic(session);
       const bye = `تدلل ${person.name}، بالسلامة!`;
@@ -689,10 +723,18 @@ async function handleUtterance(session, pcm, userId) {
     const STOP_RE = /^\W*(وكف|وقف|اطفي|أطفي|سكت|كافي)/;
     const PLAY_RE = /(?:شغل|شغّل|شغلي|شغال|شغلو|دز|اسمعني|سمعني)\s+(.{2,})/;
     const pm = text.match(PLAY_RE);
-    if (session.music && STOP_RE.test(text)) { stopMusic(session); await post(session, `⏹ ${person.name} وقف الموسيقى`); return; }
+    if (session.music && STOP_RE.test(text)) { 
+      const confirmation = getRandomConfirmation();
+      await speakConfirmation(session, confirmation);
+      stopMusic(session); 
+      await post(session, `⏹ ${person.name} وقف الموسيقى`); 
+      return; 
+    }
     if (pm) {
       const q = pm[1].replace(/[.،,!؟?]+$/g, "").trim();
       console.log(`music request: ${q}`);
+      const confirmation = getRandomConfirmation();
+      await speakConfirmation(session, confirmation);
       await post(session, `🎵 ${person.name} طلب: ${q}`);
       try { await startMusic(session, q); }
       catch (e) { await post(session, `⚠️ ما كدرت أشغل: ${shortError(e)}`); }
@@ -704,6 +746,8 @@ async function handleUtterance(session, pcm, userId) {
     const MEMORY_SUMMARY_RE = /(?:ملخص|خلاصة)\s+(?:محادثات|كلام|حوار)/i;
     
     if (MEMORY_INFO_RE.test(text)) {
+      const confirmation = getRandomConfirmation();
+      await speakConfirmation(session, confirmation);
       const facts = person.facts?.slice(0, 10).map(f => f.text) || [];
       const profile = person.profile || {};
       const prefs = person.preferences || { likes: [], dislikes: [] };
@@ -732,6 +776,8 @@ async function handleUtterance(session, pcm, userId) {
     
     if (MEMORY_CLEAR_RE.test(text)) {
       // امسح الذاكرة ما عدا الاسم
+      const confirmation = getRandomConfirmation();
+      await speakConfirmation(session, confirmation);
       const oldName = person.name;
       people[userId] = emptyPerson(userId);
       people[userId].name = oldName;
@@ -743,6 +789,8 @@ async function handleUtterance(session, pcm, userId) {
     }
     
     if (MEMORY_SUMMARY_RE.test(text)) {
+      const confirmation = getRandomConfirmation();
+      await speakConfirmation(session, confirmation);
       const summary = person.conversationSummary || "ماكو ملخص بعد، نحتاج محادثات أكثر.";
       const reply = `ملخص محادثاتنا: ${summary}`;
       await post(session, `🎤 ${person.name}: ${text}\n🤖 ${reply}`);
