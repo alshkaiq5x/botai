@@ -96,7 +96,11 @@ CONVO_TIMEOUT = float(os.getenv("CONVO_TIMEOUT", "15"))  # ثواني السكو
 SYSTEM = (
     "انت مساعد صوتي ذكي مثل أليكسا داخل روم صوتي بدسكورد. "
     "جاوب بلهجة عراقية عفوية وقصيرة (جملة او جملتين) وبصوت طبيعي. "
-    "لا تقرأ رموز او ايموجي. اذا انقاطعت اسكت فوراً."
+    "لا تقرأ رموز او ايموجي. اذا انقاطعت اسكت فوراً. "
+    "ستصلك رسائل نظامية مثل [المتحدث الآن: الاسم] لتعرف من الشخص الذي يتكلم الآن بالروم؛ "
+    "تعرّف على كل شخص باسمه وتكلم معه باسمه بشكل طبيعي بدون ما تقرأ عبارة [المتحدث الآن:]. "
+    "اذا طلب منك المستخدم المغادرة او الخروج من الروم (مثل: غادر، اطلع، اطلع من الروم، اخرج، روح، باي، مع السلامة)، "
+    "استدعِ الأداة leave_voice_channel وودّعه بجملة قصيرة."
 )
 if WAKE_WORD:
     SYSTEM += (
@@ -105,21 +109,47 @@ if WAKE_WORD:
         "تعمل بنظام محادثة مثل أليكسا: "
         f"1) في وضع الانتظار: لا تتكلم ولا ترد ولا تصدر اي صوت ابداً الا اذا ناداك شخص باسمك ({WAKE_WORD}). "
         "اذا الناس يحجون بيناتهم بدون ما ينادوك، ابقى ساكت تماماً. "
-        f"2) بمجرد ما يناديك شخص باسمك ({WAKE_WORD}) (مثلاً: هاي {WAKE_WORD})، افتح معه محادثة ورد عليه (مثلاً: هلا، تفضل) وانتظر كلامه، "
+        f"2) بمجرد ما يناديك شخص باسمك ({WAKE_WORD}) (مثلاً: هاي {WAKE_WORD})، افتح معه محادثة ورد عليه باسمه (مثلاً: هلا فلان، تفضل) وانتظر كلامه، "
         "وبعدها كمّل المحادثة معه بشكل طبيعي على كل كلامه بدون ما يحتاج يعيد اسمك."
     )
+
+
+def _norm_ar(text: str) -> str:
+    return text.lower().replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ة", "ه").replace("ى", "ي")
 
 
 def _matches_wake(text: str) -> bool:
     if not WAKE_WORD or not text:
         return False
-    t = text.lower().replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ة", "ه")
-    w = WAKE_WORD.lower().replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ة", "ه")
+    t = _norm_ar(text)
+    w = _norm_ar(WAKE_WORD)
     variants = {w, "علشكا", "الشكا", "علشكه", "الشكه", "alshka", "ashka"}
     return any(v and v in t for v in variants)
 
 
+def _matches_leave(text: str) -> bool:
+    if not text:
+        return False
+    t = _norm_ar(text)
+    phrases = (
+        "غادر",
+        "اطلع من الروم",
+        "اخرج من الروم",
+        "اترك الروم",
+        "انزل من الروم",
+        "اطلع برا",
+        "طلع من الروم",
+        "خروج من الروم",
+        "leave",
+    )
+    return any(p in t for p in phrases)
+
+
 class _ConvoClosed(Exception):
+    pass
+
+
+class _LeaveRoom(Exception):
     pass
 
 def ensure_opus():
@@ -157,9 +187,23 @@ CLIENTS = {
 COMBOS = [(v, m) for v in API_VERSIONS for m in MODELS]
 STATS = {"mic_packets": 0, "gemini_audio": 0}
 
+LEAVE_TOOL = types.Tool(
+    function_declarations=[
+        types.FunctionDeclaration(
+            name="leave_voice_channel",
+            description=(
+                "مغادرة الروم الصوتي. استدعِ هذه الأداة عندما يطلب منك المستخدم الخروج أو المغادرة "
+                "من الروم الصوتي (مثل: غادر، اطلع، اطلع من الروم، اخرج، روح، باي، مع السلامة)."
+            ),
+            parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        )
+    ]
+)
+
 LIVE_CONFIG = types.LiveConnectConfig(
     response_modalities=["AUDIO"],
     system_instruction=SYSTEM,
+    tools=[LEAVE_TOOL],
     speech_config=types.SpeechConfig(
         voice_config=types.VoiceConfig(
             prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)
@@ -242,6 +286,10 @@ class GeminiSink(voice_recv.AudioSink):
             if not LISTEN_ALL and user.id != self.owner_id:
                 return
             self.voice_session.note_speaker(user)
+        name = getattr(user, "display_name", str(user.id))
+        if user.id != self.voice_session.last_announced_speaker_id:
+            self.voice_session.last_announced_speaker_id = user.id
+            self.loop.call_soon_threadsafe(self.queue.put_nowait, ("speaker", name))
         STATS["mic_packets"] += 1
         a = np.frombuffer(data.pcm, dtype=np.int16)
         if a.size < 12:
@@ -268,7 +316,17 @@ class VoiceSession:
         self.active_user_name: str = ""
         self.last_speaker_id: int | None = None
         self.last_speaker_name: str = ""
+        self.last_announced_speaker_id: int | None = None
+        self.speaker_tags_ok: bool = True
         self.last_activity: float = 0.0
+        self.leave_requested: bool = False
+        self.leave_requested_at: float = 0.0
+
+    def request_leave(self, reason: str):
+        if not self.leave_requested:
+            self.leave_requested = True
+            self.leave_requested_at = time.monotonic()
+            print(f"[مغادرة] سيتم الخروج من الروم [{reason}]")
 
     def note_speaker(self, user):
         self.last_speaker_id = user.id
@@ -331,6 +389,7 @@ class VoiceSession:
             self.vc.listen(sink)
         print("[3] listening started")
         while self.vc.is_connected():
+            should_leave = False
             try:
                 version, model = COMBOS[self.model_idx % len(COMBOS)]
                 print(f"[4] connecting to Gemini Live, model={model}, api={version}")
@@ -352,23 +411,43 @@ class VoiceSession:
                         tg.create_task(self.recv_loop(session))
             except* asyncio.CancelledError:
                 raise
+            except* _LeaveRoom:
+                print("[مغادرة] جاري الخروج من الروم الصوتي...")
+                self.player.clear()
+                try:
+                    if self.vc.is_connected():
+                        await self.vc.disconnect()
+                except Exception as e:
+                    print("disconnect error:", repr(e))
+                guild = getattr(self.vc, "guild", None)
+                if guild:
+                    bot.sessions.pop(guild.id, None)
+                should_leave = True
             except* _ConvoClosed:
+                self.last_announced_speaker_id = None
                 self.player.clear()
             except* Exception as eg:  # الجلسة تنتهي كل كم دقيقة، نعيد الاتصال
                 print("Live session ended:", repr(eg)[:300])
                 if not self.connected_ok:
                     self.model_idx += 1  # جرب الموديل التالي
                     print("-> trying next model/api version")
+                self.last_announced_speaker_id = None
                 self.player.clear()
                 await asyncio.sleep(1)
+            if should_leave:
+                return
         print("[6] voice client disconnected, session loop ended")
 
     async def convo_watchdog(self):
-        if not WAKE_WORD:
-            return
         while True:
-            await asyncio.sleep(1)
-            if self.active_user_id is None:
+            await asyncio.sleep(0.5)
+            if self.leave_requested:
+                elapsed = time.monotonic() - self.leave_requested_at
+                # نعطي البوت فرصة يخلص جملة الوداع (بحد أقصى 4 ثواني) ثم نغادر
+                if elapsed >= 4.0 or (elapsed >= 1.2 and not self.vc.is_playing()):
+                    raise _LeaveRoom()
+                continue
+            if not WAKE_WORD or self.active_user_id is None:
                 continue
             if self.vc.is_playing():
                 self.touch_activity()
@@ -418,7 +497,24 @@ class VoiceSession:
         silence = b"\x00" * 640  # 20ms سكوت 16kHz
         while True:
             try:
-                chunk = await asyncio.wait_for(self.queue.get(), timeout=0.02)
+                item = await asyncio.wait_for(self.queue.get(), timeout=0.02)
+                if isinstance(item, tuple) and item[0] == "speaker":
+                    speaker_name = item[1]
+                    print(f"[متحدث] {speaker_name}")
+                    if self.speaker_tags_ok:
+                        try:
+                            await session.send_client_content(
+                                turns=types.Content(
+                                    role="user",
+                                    parts=[types.Part(text=f"[المتحدث الآن: {speaker_name}]")],
+                                ),
+                                turn_complete=False,
+                            )
+                        except Exception as e:
+                            print("speaker tag disabled:", repr(e)[:200])
+                            self.speaker_tags_ok = False
+                    continue
+                chunk = item
                 last_audio = time.monotonic()
                 ended = False
                 await session.send_realtime_input(
@@ -440,13 +536,33 @@ class VoiceSession:
     async def recv_loop(self, session):
         while True:
             async for response in session.receive():
+                if response.tool_call and response.tool_call.function_calls:
+                    for fc in response.tool_call.function_calls:
+                        if fc.name == "leave_voice_channel":
+                            self.request_leave(f"tool:{fc.id}")
+                            try:
+                                await session.send_tool_response(
+                                    function_responses=[
+                                        types.FunctionResponse(
+                                            id=fc.id,
+                                            name=fc.name,
+                                            response={"status": "leaving", "instruction": "ودّع المستخدم بجملة عراقية قصيرة جداً."},
+                                        )
+                                    ]
+                                )
+                            except Exception as e:
+                                print("tool_response error:", repr(e))
                 sc = response.server_content
                 if not sc:
                     continue
                 if sc.input_transcription and sc.input_transcription.text:
-                    print("[سمعتك]", sc.input_transcription.text)
-                    if WAKE_WORD and _matches_wake(sc.input_transcription.text):
+                    txt = sc.input_transcription.text
+                    print("[سمعتك]", txt)
+                    woke = WAKE_WORD and _matches_wake(txt)
+                    if woke:
                         self.open_convo("wake_word")
+                    if (self.active_user_id is not None or woke or not WAKE_WORD) and _matches_leave(txt):
+                        self.request_leave("voice_text")
                 if sc.output_transcription and sc.output_transcription.text:
                     print("[البوت]", sc.output_transcription.text)
                 if sc.interrupted:
