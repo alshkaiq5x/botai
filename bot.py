@@ -123,13 +123,26 @@ class VoiceSession:
         self.player = PlaybackSource()
 
     async def run(self):
+        try:
+            await self._run()
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            print("!!! VoiceSession crashed:")
+            traceback.print_exc()
+
+    async def _run(self):
         loop = asyncio.get_running_loop()
+        print("[1] starting session, connected =", self.vc.is_connected())
         self.vc.play(self.player)
+        print("[2] playback started")
         self.vc.listen(GeminiSink(loop, self.queue, self.owner_id))
+        print("[3] listening started")
         while self.vc.is_connected():
             try:
+                print(f"[4] connecting to Gemini Live, model={MODEL}")
                 async with client.aio.live.connect(model=MODEL, config=LIVE_CONFIG) as session:
-                    print("Gemini Live session started")
+                    print("[5] Gemini Live session started")
                     await session.send_realtime_input(
                         text="رحب بالمستخدم بجملة قصيرة بلهجة عراقية وكله انك جاهز."
                     )
@@ -143,7 +156,8 @@ class VoiceSession:
                 print("Live session ended:", repr(e))
                 traceback.print_exc()
                 self.player.clear()
-                await asyncio.sleep(1)
+                await asyncio.sleep(3)
+        print("[6] voice client disconnected, session loop ended")
 
     async def stats_loop(self):
         while True:
