@@ -10,27 +10,29 @@ const prism = require("prism-media");
 const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
-const Groq = require("groq-sdk");
 const { MsEdgeTTS, OUTPUT_FORMAT } = require("msedge-tts");
 
 // DAVE (E2EE) handshake and per-packet decrypt are done inside @discordjs/voice.
 
 const TTS_VOICE = process.env.TTS_VOICE || "ar-IQ-BasselNeural"; // أو ar-IQ-RanaNeural
-const STT_MODELS = [
-  process.env.STT_MODEL,
-  "whisper-large-v3-turbo",
-  "whisper-large-v3",
-].filter(Boolean);
+
+// ===== Google AI Studio (Gemini API) =====
+const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
+// تفريغ صوتي: gemini-transcribe-1 (مجاني: 30 طلب/دقيقة، 300 طلب/يوم)
+// اختياري STT_LANG_CODES مثل ar-EG؛ إذا فارغ يتعرف على اللهجة/اللغة تلقائياً
+const STT_LANG_CODES = (process.env.STT_LANG_CODES || "").split(",").map((s) => s.trim()).filter(Boolean);
+const STT_MODELS = [...new Set([
+  process.env.STT_MODEL || "gemini-transcribe-1",
+  ...(process.env.STT_FALLBACK_MODELS || "gemini-3.5-transcribe").split(",").map((s) => s.trim()),
+].filter(Boolean))];
 const sttCooldownUntil = new Map(); // model -> timestamp ms
-const LLM_MODELS = [
-  process.env.LLM_MODEL,
-  "openai/gpt-oss-120b",
-  "llama-3.3-70b-versatile",
-  "qwen/qwen3-32b",
-  "meta-llama/llama-4-scout-17b-16e-instruct",
-  "openai/gpt-oss-20b",
-  "llama-3.1-8b-instant",
-].filter(Boolean);
+
+// الردود: gemini-3.5-flash-lite افتراضياً + بدائل عند الحد/الفشل
+const LLM_MODELS = [...new Set([
+  process.env.LLM_MODEL || "gemini-3.5-flash-lite",
+  ...(process.env.LLM_FALLBACK_MODELS || "gemini-3.6-flash,gemini-3.8-flash").split(",").map((s) => s.trim()),
+].filter(Boolean))];
+const llmCooldownUntil = new Map(); // model -> timestamp ms
 const HALLUCINATIONS = ["ترجمة نانسي", "Amara.org", "اشتركوا في القناة", "شكرا للمشاهدة"];
 const SILENCE_MS = 1000;      // صمت يعني خلصت جملتك
 const MIN_SECONDS = 0.7;      // أقل مدة كلام تنقبل
@@ -144,13 +146,13 @@ function isLeaveCommand(session, text) {
   return false;
 }
 
-const { DISCORD_TOKEN, GROQ_API_KEY } = process.env;
-if (!DISCORD_TOKEN || !GROQ_API_KEY) {
-  console.error("Missing DISCORD_TOKEN or GROQ_API_KEY");
+const { DISCORD_TOKEN, GEMINI_API_KEY, GOOGLE_API_KEY } = process.env;
+const GEMINI_KEY = GEMINI_API_KEY || GOOGLE_API_KEY;
+if (!DISCORD_TOKEN || !GEMINI_KEY) {
+  console.error("Missing DISCORD_TOKEN or GEMINI_API_KEY (Google AI Studio key)");
   process.exit(1);
 }
 
-const groq = new Groq({ apiKey: GROQ_API_KEY });
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
@@ -180,15 +182,64 @@ function rms(pcm) {
 }
 
 function parseRetryMs(e) {
+  if (e?.retryAfterMs) return Math.max(1_000, e.retryAfterMs);
   const h = e?.headers?.get?.("retry-after") ?? e?.headers?.["retry-after"];
   if (h && !Number.isNaN(Number(h))) return Math.max(5_000, Number(h) * 1000);
   const msg = String(e?.message || "");
-  const m = msg.match(/try again in\s+(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?/i);
+  const m = msg.match(/(?:try again|retry) in\s+(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?/i);
   if (m && (m[1] || m[2] || m[3])) {
     const ms = ((Number(m[1]) || 0) * 3600 + (Number(m[2]) || 0) * 60 + (Number(m[3]) || 0)) * 1000;
     if (ms > 0) return Math.max(5_000, Math.ceil(ms));
   }
   return 60_000;
+}
+
+// نداء موحّد لـ Gemini generateContent (Google AI Studio) عبر REST بدون SDK
+async function geminiGenerate(model, body) {
+  const res = await fetch(`${GEMINI_BASE}/${encodeURIComponent(model)}:generateContent`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-goog-api-key": GEMINI_KEY },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(60_000),
+  });
+  const raw = await res.text();
+  let json = null;
+  try { json = raw ? JSON.parse(raw) : null; } catch {}
+  if (!res.ok) {
+    const g = json?.error || {};
+    const err = new Error(g.message || `Gemini HTTP ${res.status}`);
+    err.status = res.status;
+    err.apiStatus = g.status;
+    err.headers = res.headers;
+    // Gemini أحياناً يحط وقت الانتظار بـ details[].retryDelay
+    if (Array.isArray(g.details)) {
+      for (const d of g.details) {
+        const m = String(d?.retryDelay || "").match(/^([\d.]+)s$/);
+        if (m) { err.retryAfterMs = Math.max(1_000, Math.ceil(Number(m[1]) * 1000)); break; }
+      }
+    }
+    if (!err.retryAfterMs) err.retryAfterMs = parseRetryMs(err);
+    throw err;
+  }
+  return json;
+}
+
+// استخراج نص الرد (نتجاهل أجزاء التفكير thought)
+function geminiText(json) {
+  const parts = json?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return "";
+  return parts.filter((p) => p && !p.thought).map((p) => p.text || "").join("").trim();
+}
+
+// استخراج نص التفريغ الصوتي من gemini-transcribe-*
+function geminiTranscript(json) {
+  const parts = json?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return "";
+  return parts
+    .map((p) => p?.audioTranscription?.text ?? p?.text ?? "")
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function formatWait(ms) {
@@ -201,6 +252,20 @@ function formatWait(ms) {
   return rem ? `${hrs} ساعة و${rem} دقيقة` : `${hrs} ساعة`;
 }
 
+// رسائل الخطأ تنشر بالقناة: لا نطلع JSON خام (فيه org ID وتفاصيل داخلية)
+function shortError(e) {
+  const status = e?.status;
+  const msg = String(e?.message || e || "");
+  if (status === 401 || e?.apiStatus === "UNAUTHENTICATED" || /API key not valid/i.test(msg)) {
+    return "مفتاح Gemini غير صحيح (تحقق من GEMINI_API_KEY بمتغيرات Railway)";
+  }
+  if (e?.apiStatus === "PERMISSION_DENIED") return "مفتاح Gemini ما عنده صلاحية لهذا الموديل";
+  if (status === 413) return "الملف الصوتي كبير";
+  if (status === 429) return "الخدمة وصلت حد الاستخدام، جرب بعد شوية";
+  const clean = msg.replace(/\{[\s\S]*$/, "").replace(/\s+/g, " ").trim().slice(0, 140);
+  return clean || "خطأ غير معروف";
+}
+
 async function transcribe(pcm) {
   const now = Date.now();
   const models = [...new Set(STT_MODELS)];
@@ -209,18 +274,19 @@ async function transcribe(pcm) {
     const nextAt = Math.min(...models.map((m) => sttCooldownUntil.get(m) || now));
     const err = new Error("STT rate limited");
     err.code = "STT_RATE_LIMIT";
-    err.retryAfterMs = Math.max(1000, nextAt - now);
+    err.retryAfterMs = Math.max(1000, Math.max(0, nextAt - now));
     throw err;
   }
-  const wav = pcmToWav(pcm);
+  const audio = pcmToWav(pcm).toString("base64");
   let lastErr = null;
   for (const model of ready) {
     try {
-      const file = await Groq.toFile(wav, "speech.wav", { type: "audio/wav" });
-      const r = await groq.audio.transcriptions.create({
-        file, model, language: "ar", response_format: "text",
-      });
-      return (typeof r === "string" ? r : r.text || "").trim();
+      const body = {
+        contents: [{ role: "user", parts: [{ inlineData: { mimeType: "audio/wav", data: audio } }] }],
+      };
+      if (STT_LANG_CODES.length) body.generationConfig = { audioTranscriptionConfig: { languageCodes: STT_LANG_CODES } };
+      const json = await geminiGenerate(model, body);
+      return geminiTranscript(json);
     } catch (e) {
       lastErr = e;
       if (e.status === 429) {
@@ -229,9 +295,16 @@ async function transcribe(pcm) {
         console.log(`STT ${model} rate-limited for ${Math.ceil(waitMs / 1000)}s, trying fallback`);
         continue;
       }
-      if (e.status >= 500) {
-        console.log(`STT ${model} server error (${e.status}), trying fallback`);
+      if (!e.status || e.status >= 500) {
+        console.log(`STT ${model} server/network error (${e.status || e.message}), trying fallback`);
         continue;
+      }
+      // موديل مو متاح/محجوب على حسابك: نشيله حتى ما نعيد المحاولة بيه كل مرة
+      if (e.status === 404 || e.status === 403) {
+        console.log(`STT model ${model} unavailable: ${e.message}`);
+        const i = STT_MODELS.indexOf(model);
+        if (i >= 0) STT_MODELS.splice(i, 1);
+        if (STT_MODELS.length) continue;
       }
       throw e;
     }
@@ -255,22 +328,37 @@ async function think(session, text, person) {
   session.history = session.history.slice(-10);
   let reply = "";
   for (const model of [...new Set(LLM_MODELS)]) {
+    if ((llmCooldownUntil.get(model) || 0) > Date.now()) continue; // الموديل بفترة تهدئة
     try {
-      const resp = await groq.chat.completions.create({
-        model, max_tokens: 600, temperature: 0.7,
-        messages: [{ role: "system", content: SYSTEM_PROMPT + ctx }, ...session.history],
+      const contents = session.history.map((m) => ({
+        role: m.role === "assistant" ? "model" : "user",
+        parts: [{ text: m.content }],
+      }));
+      // لو قصّينا التاريخ على 10 رسائل ممكن يبدأ برسالة model؛ نخلي البداية user
+      while (contents.length && contents[0].role === "model") contents.shift();
+      const resp = await geminiGenerate(model, {
+        systemInstruction: { parts: [{ text: SYSTEM_PROMPT + ctx }] },
+        contents,
+        generationConfig: { temperature: 0.7, maxOutputTokens: 1024 },
       });
-      reply = (resp.choices?.[0]?.message?.content || "").replace(/<think>[\s\S]*?<\/think>/g, "").trim();
+      reply = geminiText(resp).replace(/<think[\s\S]*?<\/think>/g, "").trim();
       if (reply) break;
       console.log(`model ${model} returned empty reply, trying next`);
     } catch (e) {
-      if (e.status === 429 || e.status >= 500) {
-        console.log(`model ${model} rate-limited/failing (${e.status}), trying next`);
+      if (e.status === 429 || e.status >= 500 || !e.status) {
+        if (e.status === 429) {
+          const waitMs = parseRetryMs(e);
+          llmCooldownUntil.set(model, Date.now() + waitMs);
+          console.log(`model ${model} rate-limited for ${Math.ceil(waitMs / 1000)}s, trying next`);
+        } else {
+          console.log(`model ${model} failing (${e.status || e.message}), trying next`);
+        }
         continue; // حد مؤقت: نجرب اللي بعده بدون ما نحذف الموديل
       }
       if (e.status === 404 || e.status === 403) {
         console.log(`model ${model} unavailable: ${e.message}`);
-        LLM_MODELS.splice(LLM_MODELS.indexOf(model), 1);
+        const i = LLM_MODELS.indexOf(model);
+        if (i >= 0) LLM_MODELS.splice(i, 1);
         continue;
       }
       session.history.pop();
@@ -279,7 +367,11 @@ async function think(session, text, person) {
   }
   if (!reply) {
     session.history.pop();
-    throw new Error("الموديلات ما رجعت أي رد (أو غير متاحة بحساب Groq)");
+    const waits = [...new Set(LLM_MODELS)]
+      .map((m) => (llmCooldownUntil.get(m) || 0) - Date.now())
+      .filter((x) => x > 0);
+    if (waits.length) throw new Error(`الموديلات وصلت حد الاستخدام مؤقتاً، جرب بعد ${formatWait(Math.min(...waits))}`);
+    throw new Error("الموديلات ما رجعت أي رد (أو غير متاحة بحساب Gemini)");
   }
   for (const m of reply.matchAll(/\[\[\s*حفظ\s*:\s*([^\]]+)\]\]/g)) {
     const note = m[1].trim();
@@ -327,7 +419,7 @@ async function handleUtterance(session, pcm, userId) {
         const now = Date.now();
         if (now >= (session.rateNoticeUntil || 0)) {
           session.rateNoticeUntil = now + Math.min(e.retryAfterMs, 5 * 60_000);
-          await post(session, `⏳ وصلت الحد اليومي لتحويل الصوت على Groq، رح أرجع أسمعكم بعد ${formatWait(e.retryAfterMs)}.`);
+          await post(session, `⏳ وصلنا حد تحويل الصوت على Google AI Studio مؤقتاً، رح أرجع أسمعكم بعد ${formatWait(e.retryAfterMs)}.`);
         }
         return;
       }
@@ -362,7 +454,7 @@ async function handleUtterance(session, pcm, userId) {
       console.log(`music request: ${q}`);
       await post(session, `🎵 ${person.name} طلب: ${q}`);
       try { await startMusic(session, q); }
-      catch (e) { await post(session, `⚠️ ما كدرت أشغل: ${e.message}`); }
+      catch (e) { await post(session, `⚠️ ما كدرت أشغل: ${shortError(e)}`); }
       return;
     }
     if (session.music) return; // أثناء الأغنية: فقط أوامر شغل/وكف/انزل
@@ -370,19 +462,19 @@ async function handleUtterance(session, pcm, userId) {
     try { ({ reply, leave } = await think(session, text, person)); }
     catch (e) {
       console.log(`LLM error: ${e.message}`);
-      return post(session, `🎤 سمعت: ${text}\n⚠️ خطأ بالرد: ${e.message}`);
+      return post(session, `🎤 سمعت: ${text}\n⚠️ خطأ بالرد: ${shortError(e)}`);
     }
     console.log(`replied: ${reply}${leave ? " [leaving]" : ""}`);
     await post(session, `🎤 ${person.name}: ${text}\n${leave ? "👋" : "🤖"} ${reply}`);
     try { if (session.active && reply) await speak(session, reply); }
     catch (e) {
       console.log(`TTS error: ${e.message}`);
-      if (!leave) await post(session, `⚠️ فشل الرد الصوتي: ${e.message}`);
+      if (!leave) await post(session, `⚠️ فشل الرد الصوتي: ${shortError(e)}`);
     }
     if (leave) await destroySession(session.guild.id);
   } catch (e) {
     console.log(`error: ${e.stack || e}`);
-    await post(session, `⚠️ خطأ: ${e.message}`);
+    await post(session, `⚠️ خطأ: ${shortError(e)}`);
   } finally {
     session.busy = false;
   }
