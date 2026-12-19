@@ -108,7 +108,83 @@ VOICE_STYLES = {
 
 _data_dir = Path(os.getenv("DATA_DIR", "/data" if os.path.isdir("/data") else "."))
 MEMORY_FILE = _data_dir / "memory.json"
+SETTINGS_FILE = _data_dir / "settings.json"
 _MEMORY_LOCK = threading.Lock()
+_SETTINGS_LOCK = threading.Lock()
+
+DEFAULT_SETTINGS = {
+    "voice": VOICE,
+    "style": "عراقي",
+    "convo_timeout": CONVO_TIMEOUT,
+    "admin_only_leave": ADMIN_ONLY_LEAVE,
+    "beeps_enabled": True,
+    "wake_mode": bool(WAKE_WORD),
+}
+
+
+def load_bot_settings() -> dict:
+    cfg = dict(DEFAULT_SETTINGS)
+    with _SETTINGS_LOCK:
+        try:
+            if SETTINGS_FILE.exists():
+                saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+                if isinstance(saved, dict):
+                    cfg.update(saved)
+        except Exception as e:
+            print("settings load error:", repr(e))
+    return cfg
+
+
+def save_bot_settings(updates: dict) -> dict:
+    cfg = load_bot_settings()
+    cfg.update(updates)
+    with _SETTINGS_LOCK:
+        try:
+            SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            SETTINGS_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as e:
+            print("settings save error:", repr(e))
+    return cfg
+
+
+def resolve_voice_name(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    s = _norm_ar(str(raw).strip())
+    for v in AVAILABLE_VOICES:
+        if v.lower() == s:
+            return v
+    if any(k in s for k in ("بنت", "بنات", "نسائ", "انثي", "انث", "مراه", "امراه", "female", "girl", "woman")):
+        if any(k in s for k in ("ناعم", "هادي", "هادئ", "soft")):
+            return "Aoede"
+        if any(k in s for k in ("حيوي", "نشيط", "مرح")):
+            return "Zephyr"
+        return "Kore"
+    if any(k in s for k in ("رجال", "رجل", "ولد", "شاب", "ذكر", "male", "boy", "man")):
+        if any(k in s for k in ("عميق", "خشن", "فخم", "deep")):
+            return "Fenrir"
+        if any(k in s for k in ("حيوي", "مرح", "نشيط")):
+            return "Puck"
+        return "Charon"
+    return None
+
+
+def resolve_style_key(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    s = _norm_ar(str(raw).strip())
+    for k in VOICE_STYLES:
+        if _norm_ar(k) == s or _norm_ar(k) in s:
+            return k
+    if any(k in s for k in ("انجليز", "انكليز", "english")):
+        return "إنجليزي"
+    if any(k in s for k in ("فصيح", "فصحي", "عربي فصيح", "arabic")):
+        return "فصحى"
+    if any(k in s for k in ("ضحك", "مضحك", "فرفوش", "مزاح")):
+        return "مرح"
+    if any(k in s for k in ("رسمي", "رزين")):
+        return "جدي"
+    return None
 
 
 def _load_memory() -> dict:
@@ -165,7 +241,7 @@ CLOSE_BEEP = _make_chime((660.0, 440.0), 0.06, 0.10)      # نغمة إغلاق 
 TIMER_BEEP = _make_chime((880.0, 1175.0, 880.0, 1175.0), 0.09, 0.20)  # نغمة انتهاء المؤقت
 
 
-def build_system_prompt(style_key: str = "عراقي") -> str:
+def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True) -> str:
     style_desc = VOICE_STYLES.get(style_key, VOICE_STYLES["عراقي"])
     s = (
         "انت علشكا، صديق ذكي وعفوي تتكلم مثل بشر حقيقي داخل روم صوتي بدسكورد. "
@@ -180,10 +256,10 @@ def build_system_prompt(style_key: str = "عراقي") -> str:
         "6) remember_user و get_memories: لحفظ وتذكر معلومات الأشخاص بالسيرفر (اسمهم، لعبتهم المفضلة، لقبهم). "
         "7) set_timer: اذا طلبوا منك تضبط مؤقت او منبه بعد مدة معينة (ثواني او دقايق). "
         "8) update_game_score: لإدارة الألعاب والمسابقات الثقافية وحساب نقاط اللاعبين بالروم. "
-        "9) change_voice_or_style: اذا طلبوا تغيّر صوتك (رجالي/نسائي) او لهجتك او أسلوبك. "
+        "9) change_bot_settings: لتغيير أي إعداد بكامل البوت وحفظه دائماً (تغيير الصوت لبنت أو رجالي، اللهجة/الأسلوب، مدة السكوت، نغمات التنبيه، وضع النداء، أو حماية المغادرة). "
         "وعندك أيضاً بحث جوجل المباشر للأخبار والطقس والمباريات والمعلومات الحديثة."
     )
-    if WAKE_WORD:
+    if WAKE_WORD and wake_mode:
         s += (
             " اسمك هو (علشكا) وممكن ينادوك فقط بـ (علشكا، علشكه، علشكة). "
             "اذا سألك احد عن اسمك كول اسمي علشكا. "
@@ -373,17 +449,20 @@ BOT_TOOLS = types.Tool(
             ),
         ),
         types.FunctionDeclaration(
-            name="change_voice_or_style",
+            name="change_bot_settings",
             description=(
-                "تغيير صوت البوت أو لهجته/أسلوبه. الأصوات المتاحة: Charon (رجالي هادئ), Puck (رجالي حيوي), "
-                "Fenrir (رجالي عميق), Orus (رجالي), Kore (نسائي), Aoede (نسائي ناعم), Zephyr (نسائي حيوي), Leda (نسائي). "
-                "الأساليب المتاحة: عراقي، خليجي، فصحى، إنجليزي، مرح، جدي."
+                "تغيير وحفظ إعدادات البوت بالكامل بشكل دائم: الصوت (مثل: بنت، نسائي، رجالي، Charon، Puck، Kore، Fenrir، Aoede، Zephyr، Leda، Orus)، "
+                "اللهجة/الأسلوب (عراقي، خليجي، فصحى، إنجليزي، مرح، جدي)، مدة السكوت بالثواني، نغمات التنبيه، وضع النداء (علشكا)، وحماية المغادرة."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
-                    "voice": types.Schema(type=types.Type.STRING, description="اسم الصوت (اختياري)"),
-                    "style": types.Schema(type=types.Type.STRING, description="اللهجة أو الأسلوب (اختياري)"),
+                    "voice": types.Schema(type=types.Type.STRING, description="الصوت المطلوب (مثلاً: بنت، رجالي، Kore، Charon...)"),
+                    "style": types.Schema(type=types.Type.STRING, description="اللهجة أو الأسلوب (عراقي، خليجي، فصحى، إنجليزي، مرح، جدي)"),
+                    "convo_timeout": types.Schema(type=types.Type.INTEGER, description="مدة السكوت بالثواني قبل إغلاق المحادثة (5 إلى 120)"),
+                    "beeps_enabled": types.Schema(type=types.Type.BOOLEAN, description="تفعيل أو إيقاف نغمة التنبيه"),
+                    "wake_mode": types.Schema(type=types.Type.BOOLEAN, description="true لنظام النداء (علشكا فقط)، false للرد على كل الكلام"),
+                    "admin_only_leave": types.Schema(type=types.Type.BOOLEAN, description="تفعيل أو إيقاف حماية المغادرة للمشرفين فقط"),
                 },
             ),
         ),
@@ -396,8 +475,9 @@ def build_live_config(
     voice_name: str = VOICE,
     style_key: str = "عراقي",
     use_search: bool = True,
+    wake_mode: bool = True,
 ) -> types.LiveConnectConfig:
-    sys_text = build_system_prompt(style_key) + ("\n" + room_context if room_context else "")
+    sys_text = build_system_prompt(style_key, wake_mode=wake_mode) + ("\n" + room_context if room_context else "")
     tools = [BOT_TOOLS]
     if use_search:
         tools.append(types.Tool(google_search=types.GoogleSearch()))
@@ -512,9 +592,13 @@ class VoiceSession:
         self.connected_ok = False
         self.use_search = True
         self.greeted = False
-        self.voice_name: str = VOICE
-        self.style_key: str = "عراقي"
-        self.admin_only_leave: bool = ADMIN_ONLY_LEAVE
+        cfg = load_bot_settings()
+        self.voice_name: str = str(cfg.get("voice", VOICE))
+        self.style_key: str = str(cfg.get("style", "عراقي"))
+        self.convo_timeout: float = float(cfg.get("convo_timeout", CONVO_TIMEOUT))
+        self.admin_only_leave: bool = bool(cfg.get("admin_only_leave", ADMIN_ONLY_LEAVE))
+        self.beeps_enabled: bool = bool(cfg.get("beeps_enabled", True))
+        self.wake_mode: bool = bool(cfg.get("wake_mode", bool(WAKE_WORD)))
         self.scores: dict[str, int] = {}
         self.active_timers: list[asyncio.Task] = []
         self.convo_open: bool = False
@@ -568,32 +652,71 @@ class VoiceSession:
             print(f"[مغادرة] سيتم الخروج من الروم [{reason}]")
         return True
 
+    def _wake_active(self) -> bool:
+        return bool(WAKE_WORD) and self.wake_mode
+
     def request_close_convo(self, reason: str):
         print(f"[محادثة] إغلاق فوري [{reason}]")
         self.player.clear()
         self.pending_audio.clear()
-        self._play_audio(CLOSE_BEEP)
+        if self.beeps_enabled:
+            self._play_audio(CLOSE_BEEP)
         self.convo_open = False
         self.active_users.clear()
         self.turn_woke = False
         self.close_requested = True
 
-    def request_config_reload(self, voice: str | None = None, style: str | None = None) -> dict:
-        changed = {}
-        if voice:
-            matched = next((v for v in AVAILABLE_VOICES if v.lower() == voice.strip().lower()), None)
-            if matched:
-                self.voice_name = matched
-                changed["voice"] = matched
-        if style:
-            st = style.strip()
-            if st in VOICE_STYLES:
-                self.style_key = st
-                changed["style"] = st
-        if changed:
-            self.reconnect_requested = True
-            print(f"[إعدادات] تم التغيير: {changed}")
-        return {"changed": changed, "current_voice": self.voice_name, "current_style": self.style_key}
+    def apply_settings_update(self, args: dict, caller_uid: int | None = None, bypass_auth: bool = False) -> dict:
+        updates: dict = {}
+        need_reconnect = False
+        denied: list[str] = []
+
+        if args.get("voice"):
+            v = resolve_voice_name(args.get("voice"))
+            if v:
+                updates["voice"] = v
+                need_reconnect = True
+
+        if args.get("style"):
+            st = resolve_style_key(args.get("style"))
+            if st:
+                updates["style"] = st
+                need_reconnect = True
+
+        if args.get("convo_timeout") is not None:
+            try:
+                t = max(5.0, min(float(args["convo_timeout"]), 120.0))
+                updates["convo_timeout"] = t
+            except Exception:
+                pass
+
+        if args.get("beeps_enabled") is not None:
+            updates["beeps_enabled"] = bool(args["beeps_enabled"])
+
+        if args.get("wake_mode") is not None:
+            updates["wake_mode"] = bool(args["wake_mode"])
+            need_reconnect = True
+
+        if args.get("admin_only_leave") is not None:
+            if bypass_auth or self._is_authorized_to_leave(caller_uid):
+                updates["admin_only_leave"] = bool(args["admin_only_leave"])
+            else:
+                denied.append("admin_only_leave")
+
+        saved = save_bot_settings(updates) if updates else load_bot_settings()
+        # تطبيق التغييرات على كل جلسات البوت النشطة فوراً
+        for sess in list(bot.session_objs.values()):
+            sess.voice_name = str(saved.get("voice", VOICE))
+            sess.style_key = str(saved.get("style", "عراقي"))
+            sess.convo_timeout = float(saved.get("convo_timeout", CONVO_TIMEOUT))
+            sess.admin_only_leave = bool(saved.get("admin_only_leave", ADMIN_ONLY_LEAVE))
+            sess.beeps_enabled = bool(saved.get("beeps_enabled", True))
+            sess.wake_mode = bool(saved.get("wake_mode", bool(WAKE_WORD)))
+            if need_reconnect:
+                sess.reconnect_requested = True
+        if updates:
+            print(f"[إعدادات البوت] تم الحفظ والتطبيق على كامل البوت: {updates}")
+        return {"updated": updates, "denied": denied, "current_settings": saved}
 
     async def _send_text_chat(self, text: str) -> bool:
         targets = [getattr(self.vc, "channel", None), self.text_channel]
@@ -662,7 +785,7 @@ class VoiceSession:
         self.last_activity = time.monotonic()
 
     def _turn_allowed(self) -> bool:
-        if not WAKE_WORD or self.allow_greeting_audio or self.turn_woke:
+        if not self._wake_active() or self.allow_greeting_audio or self.turn_woke:
             return True
         if not self.convo_open or not self.active_users:
             return False
@@ -676,7 +799,7 @@ class VoiceSession:
             self.pending_audio.clear()
 
     def open_convo(self, reason: str):
-        if not WAKE_WORD:
+        if not self._wake_active():
             return
         uid, name = self._pick_caller()
         self.turn_woke = True
@@ -689,7 +812,8 @@ class VoiceSession:
         if not self.convo_open:
             self.convo_open = True
             print(f"[محادثة] فتحت محادثة مع {name or '?'} ({uid}) [{reason}]")
-            self._play_audio(WAKE_BEEP)
+            if self.beeps_enabled:
+                self._play_audio(WAKE_BEEP)
         self._flush_pending()
 
     async def run(self):
@@ -782,6 +906,7 @@ class VoiceSession:
                     voice_name=self.voice_name,
                     style_key=self.style_key,
                     use_search=self.use_search,
+                    wake_mode=self.wake_mode,
                 )
                 async with CLIENTS[version].aio.live.connect(model=model, config=live_cfg) as session:
                     self.connected_ok = True
@@ -868,17 +993,18 @@ class VoiceSession:
                 raise _ReconnectConfig()
             if self.close_requested:
                 raise _ConvoClosed()
-            if not WAKE_WORD or not self.convo_open:
+            if not self._wake_active() or not self.convo_open:
                 continue
             if self.vc.is_playing():
                 self.touch_activity()
                 continue
-            if time.monotonic() - self.last_activity >= CONVO_TIMEOUT:
+            if time.monotonic() - self.last_activity >= self.convo_timeout:
                 print(
                     f"[محادثة] أغلقت المحادثة ({list(self.active_users.values())}) "
-                    f"بسبب السكوت ({CONVO_TIMEOUT:.0f}ث) -> رجعت لوضع الانتظار"
+                    f"بسبب السكوت ({self.convo_timeout:.0f}ث) -> رجعت لوضع الانتظار"
                 )
-                self._play_audio(CLOSE_BEEP)
+                if self.beeps_enabled:
+                    self._play_audio(CLOSE_BEEP)
                 self.convo_open = False
                 self.active_users.clear()
                 self.last_speaker_id = None
@@ -1017,12 +1143,8 @@ class VoiceSession:
                 return {"status": "updated", "player": player, "score": self.scores[player], "scores": self.scores}
             return {"scores": dict(sorted(self.scores.items(), key=lambda kv: kv[1], reverse=True))}
 
-        if name == "change_voice_or_style":
-            res = self.request_config_reload(
-                voice=args.get("voice"),
-                style=args.get("style"),
-            )
-            return res
+        if name == "change_bot_settings":
+            return self.apply_settings_update(args, caller_uid=caller_uid)
 
         return {"status": "unknown_tool"}
 
@@ -1051,13 +1173,14 @@ class VoiceSession:
                     txt = sc.input_transcription.text
                     print("[سمعتك]", txt)
                     self.recent_input_text = (self.recent_input_text + " " + txt)[-200:]
-                    woke = WAKE_WORD and _matches_wake(self.recent_input_text)
+                    wake_on = self._wake_active()
+                    woke = wake_on and _matches_wake(self.recent_input_text)
                     if woke:
                         self.open_convo("wake_word")
-                    if (self.convo_open or woke or not WAKE_WORD) and _matches_stop(self.recent_input_text):
+                    if (self.convo_open or woke or not wake_on) and _matches_stop(self.recent_input_text):
                         self.request_close_convo("voice_stop")
                         continue
-                    if (self.convo_open or woke or not WAKE_WORD) and _matches_leave(self.recent_input_text):
+                    if (self.convo_open or woke or not wake_on) and _matches_leave(self.recent_input_text):
                         self.request_leave("voice_text")
                 if sc.output_transcription and sc.output_transcription.text:
                     if self._turn_allowed():
@@ -1136,28 +1259,30 @@ async def leave(interaction: discord.Interaction):
     await interaction.response.send_message("مع السلامة 👋")
 
 
-@bot.tree.command(name="voice", description="تغيير صوت علشكا مباشرة")
+@bot.tree.command(name="voice", description="تغيير صوت علشكا وحفظه بكامل البوت")
 @app_commands.choices(
     name=[app_commands.Choice(name=v, value=v) for v in AVAILABLE_VOICES]
 )
 async def change_voice(interaction: discord.Interaction, name: app_commands.Choice[str]):
     sess = bot.session_objs.get(interaction.guild.id)
-    if not sess:
-        return await interaction.response.send_message("البوت مو موجود بروم صوتي حالياً.", ephemeral=True)
-    sess.request_config_reload(voice=name.value)
-    await interaction.response.send_message(f"تم تغيير الصوت إلى **{name.value}** 🔊")
+    if sess:
+        sess.apply_settings_update({"voice": name.value}, bypass_auth=True)
+    else:
+        save_bot_settings({"voice": name.value})
+    await interaction.response.send_message(f"تم تغيير الصوت وحفظه بكامل البوت إلى **{name.value}** 🔊")
 
 
-@bot.tree.command(name="style", description="تغيير لهجة وأسلوب علشكا")
+@bot.tree.command(name="style", description="تغيير لهجة وأسلوب علشكا وحفظه بكامل البوت")
 @app_commands.choices(
     mode=[app_commands.Choice(name=k, value=k) for k in VOICE_STYLES.keys()]
 )
 async def change_style(interaction: discord.Interaction, mode: app_commands.Choice[str]):
     sess = bot.session_objs.get(interaction.guild.id)
-    if not sess:
-        return await interaction.response.send_message("البوت مو موجود بروم صوتي حالياً.", ephemeral=True)
-    sess.request_config_reload(style=mode.value)
-    await interaction.response.send_message(f"تم تغيير الأسلوب إلى **{mode.value}** 🎭")
+    if sess:
+        sess.apply_settings_update({"style": mode.value}, bypass_auth=True)
+    else:
+        save_bot_settings({"style": mode.value})
+    await interaction.response.send_message(f"تم تغيير الأسلوب وحفظه بكامل البوت إلى **{mode.value}** 🎭")
 
 
 @bot.tree.command(name="protect", description="تفعيل أو إيقاف حماية المغادرة (فقط المشرفين أو اللي دخّله)")
@@ -1169,13 +1294,29 @@ async def change_style(interaction: discord.Interaction, mode: app_commands.Choi
 )
 async def protect(interaction: discord.Interaction, state: app_commands.Choice[str]):
     sess = bot.session_objs.get(interaction.guild.id)
-    if not sess:
-        return await interaction.response.send_message("البوت مو موجود بروم صوتي حالياً.", ephemeral=True)
-    if not sess._is_authorized_to_leave(interaction.user.id):
+    if sess and not sess._is_authorized_to_leave(interaction.user.id):
         return await interaction.response.send_message("هذا الأمر للمشرفين أو اللي دخّل البوت فقط.", ephemeral=True)
-    sess.admin_only_leave = state.value == "on"
-    msg = "تم **تفعيل** حماية المغادرة 🔒" if sess.admin_only_leave else "تم **إيقاف** حماية المغادرة 🔓"
+    val = state.value == "on"
+    if sess:
+        sess.apply_settings_update({"admin_only_leave": val}, bypass_auth=True)
+    else:
+        save_bot_settings({"admin_only_leave": val})
+    msg = "تم **تفعيل** حماية المغادرة وحفظها 🔒" if val else "تم **إيقاف** حماية المغادرة وحفظها 🔓"
     await interaction.response.send_message(msg)
+
+
+@bot.tree.command(name="settings", description="عرض إعدادات علشكا الحالية المحفوظة")
+async def show_settings(interaction: discord.Interaction):
+    cfg = load_bot_settings()
+    lines = [
+        f"• **الصوت:** {cfg.get('voice')}",
+        f"• **اللهجة/الأسلوب:** {cfg.get('style')}",
+        f"• **نظام النداء (علشكا):** {'مفعّل' if cfg.get('wake_mode') else 'مطفّي (يرد على الكل)'}",
+        f"• **مدة السكوت:** {cfg.get('convo_timeout')} ثانية",
+        f"• **نغمات التنبيه:** {'مفعّلة' if cfg.get('beeps_enabled') else 'مطفّية'}",
+        f"• **حماية المغادرة:** {'للمشرفين فقط 🔒' if cfg.get('admin_only_leave') else 'مفتوحة للكل 🔓'}",
+    ]
+    await interaction.response.send_message("⚙️ **إعدادات علشكا الحالية:**\n" + "\n".join(lines), ephemeral=True)
 
 
 @bot.tree.command(name="memory", description="عرض ذاكرة علشكا المحفوظة عن أعضاء السيرفر")
