@@ -2,6 +2,7 @@ import os
 import time
 import asyncio
 import threading
+import traceback
 
 import numpy as np
 import discord
@@ -29,6 +30,7 @@ if WAKE_WORD:
     )
 
 client = genai.Client(api_key=GEMINI_KEY)
+STATS = {"mic_packets": 0, "gemini_audio": 0}
 
 LIVE_CONFIG = types.LiveConnectConfig(
     response_modalities=["AUDIO"],
@@ -38,6 +40,8 @@ LIVE_CONFIG = types.LiveConnectConfig(
             prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)
         )
     ),
+    input_audio_transcription=types.AudioTranscriptionConfig(),
+    output_audio_transcription=types.AudioTranscriptionConfig(),
     context_window_compression=types.ContextWindowCompressionConfig(
         sliding_window=types.SlidingWindow()
     ),
@@ -98,6 +102,7 @@ class GeminiSink(voice_recv.AudioSink):
             return
         if not LISTEN_ALL and user.id != self.owner_id:
             return
+        STATS["mic_packets"] += 1
         a = np.frombuffer(data.pcm, dtype=np.int16)
         if a.size < 12:
             return
@@ -125,15 +130,25 @@ class VoiceSession:
             try:
                 async with client.aio.live.connect(model=MODEL, config=LIVE_CONFIG) as session:
                     print("Gemini Live session started")
+                    await session.send_realtime_input(
+                        text="رحب بالمستخدم بجملة قصيرة بلهجة عراقية وكله انك جاهز."
+                    )
                     async with asyncio.TaskGroup() as tg:
+                        tg.create_task(self.stats_loop())
                         tg.create_task(self.send_loop(session))
                         tg.create_task(self.recv_loop(session))
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # الجلسة تنتهي كل كم دقيقة، نعيد الاتصال
                 print("Live session ended:", repr(e))
+                traceback.print_exc()
                 self.player.clear()
                 await asyncio.sleep(1)
+
+    async def stats_loop(self):
+        while True:
+            await asyncio.sleep(5)
+            print(f"[stats] mic_packets={STATS['mic_packets']} gemini_audio_chunks={STATS['gemini_audio']}")
 
     async def send_loop(self, session):
         last_audio = 0.0
@@ -166,11 +181,16 @@ class VoiceSession:
                 sc = response.server_content
                 if not sc:
                     continue
+                if sc.input_transcription and sc.input_transcription.text:
+                    print("[سمعتك]", sc.input_transcription.text)
+                if sc.output_transcription and sc.output_transcription.text:
+                    print("[البوت]", sc.output_transcription.text)
                 if sc.interrupted:
                     self.player.clear()  # قاطعته، يسكت فوراً
                 if sc.model_turn:
                     for part in sc.model_turn.parts:
                         if part.inline_data and part.inline_data.data:
+                            STATS["gemini_audio"] += 1
                             self.player.push(part.inline_data.data)
 
 
