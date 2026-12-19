@@ -91,6 +91,7 @@ MODELS = list(dict.fromkeys(m for m in _candidates if m))
 VOICE = os.getenv("GEMINI_VOICE", "Charon")  # Puck, Charon, Kore, Fenrir, Aoede, Zephyr...
 WAKE_WORD = os.getenv("WAKE_WORD", "علشكا").strip()  # فارغ = يرد على كل كلام
 LISTEN_ALL = os.getenv("LISTEN_ALL", "1") == "1"  # 1 = يسمع كل من بالروم
+CONVO_TIMEOUT = float(os.getenv("CONVO_TIMEOUT", "15"))  # ثواني السكوت قبل إغلاق المحادثة
 
 SYSTEM = (
     "انت مساعد صوتي ذكي مثل أليكسا داخل روم صوتي بدسكورد. "
@@ -99,12 +100,27 @@ SYSTEM = (
 )
 if WAKE_WORD:
     SYSTEM += (
-        f" اسمك هو ({WAKE_WORD}) وممكن ينادوك ({WAKE_WORD}، يا {WAKE_WORD}، الشكا، علشكة، الشكة). "
+        f" اسمك هو ({WAKE_WORD}) وممكن ينادوك ({WAKE_WORD}، يا {WAKE_WORD}، هاي {WAKE_WORD}، الشكا، علشكة، الشكة). "
         "اذا سألك احد عن اسمك كول اسمي " + WAKE_WORD + ". "
-        "قاعدة صارمة جداً مثل نظام أليكسا: لا ترد ولا تتكلم ولا تصدر اي صوت ابداً "
-        f"الا اذا الشخص اللي يحجي ناداك صراحة باسمك ({WAKE_WORD}). "
-        "اذا الناس بالروم يحجون بيناتهم بدون ما ينادون اسمك، ابقى ساكت تماماً ولا تقول اي شي."
+        "تعمل بنظام محادثة مثل أليكسا: "
+        f"1) في وضع الانتظار: لا تتكلم ولا ترد ولا تصدر اي صوت ابداً الا اذا ناداك شخص باسمك ({WAKE_WORD}). "
+        "اذا الناس يحجون بيناتهم بدون ما ينادوك، ابقى ساكت تماماً. "
+        f"2) بمجرد ما يناديك شخص باسمك ({WAKE_WORD}) (مثلاً: هاي {WAKE_WORD})، افتح معه محادثة ورد عليه (مثلاً: هلا، تفضل) وانتظر كلامه، "
+        "وبعدها كمّل المحادثة معه بشكل طبيعي على كل كلامه بدون ما يحتاج يعيد اسمك."
     )
+
+
+def _matches_wake(text: str) -> bool:
+    if not WAKE_WORD or not text:
+        return False
+    t = text.lower().replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ة", "ه")
+    w = WAKE_WORD.lower().replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ة", "ه")
+    variants = {w, "علشكا", "الشكا", "علشكه", "الشكه", "alshka", "ashka"}
+    return any(v and v in t for v in variants)
+
+
+class _ConvoClosed(Exception):
+    pass
 
 def ensure_opus():
     """تحميل libopus يدوياً لأن discord.py ما يلقاه تلقائياً على Railway."""
@@ -204,11 +220,12 @@ class PlaybackSource(discord.AudioSource):
 class GeminiSink(voice_recv.AudioSink):
     """يستقبل صوت الدسكورد (48kHz ستيريو) ويحوله 16kHz مونو ويحطه بالطابور."""
 
-    def __init__(self, loop: asyncio.AbstractEventLoop, queue: asyncio.Queue, owner_id: int):
+    def __init__(self, loop: asyncio.AbstractEventLoop, queue: asyncio.Queue, owner_id: int, voice_session: "VoiceSession"):
         super().__init__()
         self.loop = loop
         self.queue = queue
         self.owner_id = owner_id
+        self.voice_session = voice_session
 
     def wants_opus(self) -> bool:
         return False
@@ -216,8 +233,15 @@ class GeminiSink(voice_recv.AudioSink):
     def write(self, user, data):
         if user is None or getattr(user, "bot", False):
             return
-        if not LISTEN_ALL and user.id != self.owner_id:
-            return
+        active = self.voice_session.active_user_id
+        if active is not None:
+            if user.id != active:
+                return  # محادثة مفتوحة مع شخص واحد، نتجاهل الباقين
+            self.voice_session.touch_activity()
+        else:
+            if not LISTEN_ALL and user.id != self.owner_id:
+                return
+            self.voice_session.note_speaker(user)
         STATS["mic_packets"] += 1
         a = np.frombuffer(data.pcm, dtype=np.int16)
         if a.size < 12:
@@ -240,6 +264,26 @@ class VoiceSession:
         self.model_idx = 0
         self.connected_ok = False
         self.greeted = False
+        self.active_user_id: int | None = None
+        self.active_user_name: str = ""
+        self.last_speaker_id: int | None = None
+        self.last_speaker_name: str = ""
+        self.last_activity: float = 0.0
+
+    def note_speaker(self, user):
+        self.last_speaker_id = user.id
+        self.last_speaker_name = getattr(user, "display_name", str(user.id))
+
+    def touch_activity(self):
+        self.last_activity = time.monotonic()
+
+    def open_convo(self, reason: str):
+        if not WAKE_WORD or self.active_user_id is not None or self.last_speaker_id is None:
+            return
+        self.active_user_id = self.last_speaker_id
+        self.active_user_name = self.last_speaker_name
+        self.last_activity = time.monotonic()
+        print(f"[محادثة] فتحت محادثة مع {self.active_user_name} ({self.active_user_id}) [{reason}]")
 
     async def run(self):
         try:
@@ -280,7 +324,7 @@ class VoiceSession:
         await self._wait_dave_ready(3.0)
         print("[1] starting session, connected =", self.vc.is_connected())
         print("[2] playback will start when Gemini speaks")
-        sink = GeminiSink(loop, self.queue, self.owner_id)
+        sink = GeminiSink(loop, self.queue, self.owner_id, self)
         if voice_recv_dave and hasattr(voice_recv_dave, "listen"):
             await voice_recv_dave.listen(self.vc, sink)
         else:
@@ -303,18 +347,42 @@ class VoiceSession:
                         await session.send_realtime_input(text=greeting)
                     async with asyncio.TaskGroup() as tg:
                         tg.create_task(self.stats_loop())
+                        tg.create_task(self.convo_watchdog())
                         tg.create_task(self.send_loop(session))
                         tg.create_task(self.recv_loop(session))
-            except asyncio.CancelledError:
+            except* asyncio.CancelledError:
                 raise
-            except Exception as e:  # الجلسة تنتهي كل كم دقيقة، نعيد الاتصال
-                print("Live session ended:", repr(e)[:300])
+            except* _ConvoClosed:
+                self.player.clear()
+            except* Exception as eg:  # الجلسة تنتهي كل كم دقيقة، نعيد الاتصال
+                print("Live session ended:", repr(eg)[:300])
                 if not self.connected_ok:
                     self.model_idx += 1  # جرب الموديل التالي
                     print("-> trying next model/api version")
                 self.player.clear()
                 await asyncio.sleep(1)
         print("[6] voice client disconnected, session loop ended")
+
+    async def convo_watchdog(self):
+        if not WAKE_WORD:
+            return
+        while True:
+            await asyncio.sleep(1)
+            if self.active_user_id is None:
+                continue
+            if self.vc.is_playing():
+                self.touch_activity()
+                continue
+            if time.monotonic() - self.last_activity >= CONVO_TIMEOUT:
+                print(
+                    f"[محادثة] أغلقت المحادثة مع {self.active_user_name} "
+                    f"بسبب السكوت ({CONVO_TIMEOUT:.0f}ث) -> رجعت لوضع الانتظار"
+                )
+                self.active_user_id = None
+                self.active_user_name = ""
+                self.last_speaker_id = None
+                self.last_speaker_name = ""
+                raise _ConvoClosed()
 
     async def stats_loop(self):
         while True:
@@ -377,6 +445,8 @@ class VoiceSession:
                     continue
                 if sc.input_transcription and sc.input_transcription.text:
                     print("[سمعتك]", sc.input_transcription.text)
+                    if WAKE_WORD and _matches_wake(sc.input_transcription.text):
+                        self.open_convo("wake_word")
                 if sc.output_transcription and sc.output_transcription.text:
                     print("[البوت]", sc.output_transcription.text)
                 if sc.interrupted:
@@ -385,6 +455,10 @@ class VoiceSession:
                     for part in sc.model_turn.parts:
                         if part.inline_data and part.inline_data.data:
                             STATS["gemini_audio"] += 1
+                            if WAKE_WORD and self.active_user_id is None and self.last_speaker_id is not None:
+                                self.open_convo("bot_reply")
+                            if self.active_user_id is not None:
+                                self.touch_activity()
                             self.player.push(part.inline_data.data)
                             if not self.vc.is_playing() and self._ensure_dave_ready():
                                 try:
