@@ -1220,13 +1220,35 @@ class Bot(discord.Client):
         self.session_objs: dict[int, VoiceSession] = {}
 
     async def setup_hook(self):
-        await self.tree.sync()
+        cmds = await self.tree.sync()
+        print(f"Synced {len(cmds)} global slash commands")
 
     async def on_ready(self):
         print(f"Logged in as {self.user}")
+        for guild in self.guilds:
+            try:
+                self.tree.copy_global_to(guild=guild)
+                synced = await self.tree.sync(guild=guild)
+                print(f"Synced {len(synced)} commands to guild: {guild.name} ({guild.id})")
+            except Exception as e:
+                print(f"Guild sync error ({guild.name}):", repr(e))
 
 
 bot = Bot()
+
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    print("Slash command error:", repr(error))
+    traceback.print_exception(type(error), error, error.__traceback__)
+    msg = f"صار خطأ بتنفيذ الأمر: `{error}`"
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except Exception:
+        pass
 
 
 @bot.tree.command(name="join", description="ادخل الروم الصوتي وابدأ احجي وياك")
