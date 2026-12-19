@@ -12,9 +12,25 @@ from discord.ext import voice_recv
 from google import genai
 from google.genai import types
 
+try:
+    import voice_recv_dave
+
+    voice_recv_dave.install()  # يفك تشفير DAVE للصوت الداخل
+    print("DAVE receive patch installed")
+except Exception as e:
+    voice_recv_dave = None
+    print("!!! DAVE patch NOT installed:", repr(e))
+
 TOKEN = os.environ["DISCORD_TOKEN"]
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
-MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-live")
+_candidates = [
+    os.getenv("GEMINI_MODEL", "").strip(),
+    "gemini-4-live",
+    "gemini-3.8-live",
+    "gemini-3.1-flash-live-preview",
+    "gemini-2.5-flash-native-audio-preview-12-2025",
+]
+MODELS = list(dict.fromkeys(m for m in _candidates if m))
 VOICE = os.getenv("GEMINI_VOICE", "Charon")  # Puck, Charon, Kore, Fenrir, Aoede, Zephyr...
 WAKE_WORD = os.getenv("WAKE_WORD", "").strip()  # فارغ = يرد على كل كلام
 LISTEN_ALL = os.getenv("LISTEN_ALL", "0") == "1"  # 1 = يسمع كل من بالروم
@@ -147,6 +163,8 @@ class VoiceSession:
         self.owner_id = owner_id
         self.queue: asyncio.Queue = asyncio.Queue()
         self.player = PlaybackSource()
+        self.model_idx = 0
+        self.connected_ok = False
 
     async def run(self):
         try:
@@ -166,9 +184,11 @@ class VoiceSession:
         print("[3] listening started")
         while self.vc.is_connected():
             try:
-                print(f"[4] connecting to Gemini Live, model={MODEL}")
-                async with client.aio.live.connect(model=MODEL, config=LIVE_CONFIG) as session:
-                    print("[5] Gemini Live session started")
+                model = MODELS[self.model_idx % len(MODELS)]
+                print(f"[4] connecting to Gemini Live, model={model}")
+                async with client.aio.live.connect(model=model, config=LIVE_CONFIG) as session:
+                    self.connected_ok = True
+                    print(f"[5] Gemini Live session started with {model}")
                     await session.send_realtime_input(
                         text="رحب بالمستخدم بجملة قصيرة بلهجة عراقية وكله انك جاهز."
                     )
@@ -179,8 +199,10 @@ class VoiceSession:
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # الجلسة تنتهي كل كم دقيقة، نعيد الاتصال
-                print("Live session ended:", repr(e))
-                traceback.print_exc()
+                print("Live session ended:", repr(e)[:300])
+                if not self.connected_ok:
+                    self.model_idx += 1  # جرب الموديل التالي
+                    print("-> trying next model")
                 self.player.clear()
                 await asyncio.sleep(3)
         print("[6] voice client disconnected, session loop ended")
@@ -188,7 +210,13 @@ class VoiceSession:
     async def stats_loop(self):
         while True:
             await asyncio.sleep(5)
-            print(f"[stats] mic_packets={STATS['mic_packets']} gemini_audio_chunks={STATS['gemini_audio']}")
+            extra = ""
+            if voice_recv_dave:
+                try:
+                    extra = f" dave={voice_recv_dave.summary()}"
+                except Exception:
+                    pass
+            print(f"[stats] mic_packets={STATS['mic_packets']} gemini_audio_chunks={STATS['gemini_audio']}{extra}")
 
     async def send_loop(self, session):
         last_audio = 0.0

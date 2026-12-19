@@ -1,5 +1,5 @@
 [phases.setup]
-aptPkgs = ["ffmpeg", "libopus0"]
+aptPkgs = ["libopus0", "git"]
 
 [start]
 cmd = "python bot.py"
