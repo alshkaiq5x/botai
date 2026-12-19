@@ -46,6 +46,12 @@ const RATE = 48000, CHANNELS = 2;
 const FOLLOW_UP_INITIAL_MS = 10_000;  // مدة أولية بعد كلمة التنبيه (10 ثواني)
 const FOLLOW_UP_EXTEND_MS = 8_000;    // تمديد بعد كل أمر في وضع المتابعة (8 ثواني)
 
+// Smart Speaker Focus - تركيز ذكي على متحدث واحد
+const SPEAKER_FOCUS_ENABLED = true;        // تفعيل التركيز الذكي
+const SPEAKER_FOCUS_HOLD_MS = 3_000;       // يمسك نفس المتحدث لـ 3 ثواني بعد سكوته
+const SPEAKER_FOCUS_SWITCH_COOLDOWN_MS = 1_500; // تبريد قبل تبديل المتحدث (يمنع الترنح)
+const SPEAKER_FOCUS_MIN_RMS_DIFF = 50;     // أقل فرق RMS لتبديل المتحدث
+
 // تأكيدات صوتية فورية بأسلوب الكسا
 const CONFIRMATIONS = [
   "حاضر", "تمام", "أمرك", "وكو", "طيب", "ماشي", "بشر", "إن شاء الله"
@@ -834,6 +840,50 @@ async function handleUtterance(session, pcm, userId) {
 
 function listen(session) {
   const { receiver } = session.connection;
+  const speakerRMS = new Map();
+  
+  function updateFocus(currentUserId, currentRMS) {
+    if (!SPEAKER_FOCUS_ENABLED) return currentUserId;
+    const now = Date.now();
+    speakerRMS.set(currentUserId, { rms: currentRMS, lastUpdate: now });
+    for (const [uid, data] of speakerRMS.entries()) {
+      if (now - data.lastUpdate > 5000) speakerRMS.delete(uid);
+    }
+    const speakers = Array.from(speakerRMS.entries());
+    if (speakers.length <= 1) return currentUserId;
+    if (session.followUpUntil && now < session.followUpUntil) {
+      if (session.focusedSpeakerId && speakerRMS.has(session.focusedSpeakerId)) {
+        session.focusHoldUntil = now + SPEAKER_FOCUS_HOLD_MS;
+        return session.focusedSpeakerId;
+      }
+    }
+    if (session.focusedSpeakerId && now < session.focusHoldUntil) {
+      if (speakerRMS.has(session.focusedSpeakerId)) return session.focusedSpeakerId;
+    }
+    if (now - session.lastFocusSwitch < SPEAKER_FOCUS_SWITCH_COOLDOWN_MS) {
+      if (session.focusedSpeakerId && speakerRMS.has(session.focusedSpeakerId)) return session.focusedSpeakerId;
+    }
+    let loudest = speakers.reduce((max, [uid, data]) => data.rms > max.rms ? { uid, rms: data.rms } : max, { uid: null, rms: -1 });
+    if (session.focusedSpeakerId && speakerRMS.has(session.focusedSpeakerId)) {
+      const curRMS = speakerRMS.get(session.focusedSpeakerId).rms;
+      if (loudest.rms - curRMS < SPEAKER_FOCUS_MIN_RMS_DIFF) return session.focusedSpeakerId;
+    }
+    if (loudest.uid && loudest.uid !== session.focusedSpeakerId) {
+      console.log(`[FOCUS] Switch: ${session.focusedSpeakerId} -> ${loudest.uid} (RMS: ${loudest.rms})`);
+      session.focusedSpeakerId = loudest.uid;
+      session.focusedSpeakerRMS = loudest.rms;
+      session.lastFocusSwitch = now;
+      session.focusHoldUntil = now + SPEAKER_FOCUS_HOLD_MS;
+    } else if (!session.focusedSpeakerId && loudest.uid) {
+      console.log(`[FOCUS] Initial: ${loudest.uid} (RMS: ${loudest.rms})`);
+      session.focusedSpeakerId = loudest.uid;
+      session.focusedSpeakerRMS = loudest.rms;
+      session.lastFocusSwitch = now;
+      session.focusHoldUntil = now + SPEAKER_FOCUS_HOLD_MS;
+    }
+    return session.focusedSpeakerId;
+  }
+  
   receiver.speaking.on("start", (userId) => {
     console.log(`[DEBUG] speaking start: userId=${userId}, busy=${session.busy}, listening=${session.listening.has(userId)}`);
     if (session.busy || session.listening.has(userId)) return;
@@ -843,23 +893,27 @@ function listen(session) {
       session.seen.add(userId);
       console.log(`[DEBUG] first time receiving audio from ${userId}`);
     }
-    const opus = receiver.subscribe(userId, {
-      end: { behavior: EndBehaviorType.AfterSilence, duration: SILENCE_MS },
-    });
+    const opus = receiver.subscribe(userId, { end: { behavior: EndBehaviorType.AfterSilence, duration: SILENCE_MS } });
     const decoder = new prism.opus.Decoder({ rate: RATE, channels: CHANNELS, frameSize: 960 });
     const chunks = [];
-    // VAD على الطاقة: ديسكورد يرسل حزم باستمرار حتى مع الضجيج، فما نعتمد على انقطاع الحزم
-    let started = false, lastLoud = 0, loudFrames = 0, preroll = [];
+    let started = false, lastLoud = 0, loudFrames = 0, preroll = [], currentRMS = 0;
     const t0 = Date.now();
     const stop = () => { opus.unpipe(decoder); opus.destroy(); decoder.end(); };
     decoder.on("data", (c) => {
       const loud = rms(c) >= FRAME_RMS;
       const now = Date.now();
+      currentRMS = rms(c);
+      const focusedId = updateFocus(userId, currentRMS);
+      if (focusedId !== userId) {
+        if (loud) { started = true; lastLoud = now; loudFrames++; }
+        if (now - lastLoud > SILENCE_MS || now - t0 > MAX_SECONDS * 1000) stop();
+        return;
+      }
       if (loud) { started = true; lastLoud = now; loudFrames++; }
       if (!started) {
         preroll.push(c);
-        if (preroll.length > 10) preroll.shift(); // ~200ms قبل الكلام
-        if (now - t0 > 5000) stop(); // ما في كلام فعلي
+        if (preroll.length > 10) preroll.shift();
+        if (now - t0 > 5000) stop();
         return;
       }
       if (preroll.length) { chunks.push(...preroll); preroll = []; }
@@ -870,23 +924,19 @@ function listen(session) {
     const finish = () => {
       if (finished) return;
       finished = true;
-      session.listening.delete(userId); // لازم دايماً، وإلا المستخدم يعلق للأبد
+      session.listening.delete(userId);
+      speakerRMS.delete(userId);
+      if (session.focusedSpeakerId === userId) { session.focusedSpeakerId = null; session.focusedSpeakerRMS = 0; }
       const pcm = Buffer.concat(chunks);
       const duration = (pcm.length / (RATE * CHANNELS * 2)).toFixed(1);
-      console.log(`[DEBUG] finish: started=${started}, loudFrames=${loudFrames}, duration=${duration}s, active=${session.active}, busy=${session.busy}, MIN_LOUD_FRAMES=${MIN_LOUD_FRAMES}`);
+      console.log(`[DEBUG] finish: userId=${userId}, started=${started}, loudFrames=${loudFrames}, duration=${duration}s, active=${session.active}, busy=${session.busy}, MIN_LOUD_FRAMES=${MIN_LOUD_FRAMES}`);
       if (started && loudFrames >= MIN_LOUD_FRAMES && session.active && !session.busy && pcm.length >= RATE * CHANNELS * 2 * MIN_SECONDS) {
         console.log(`[DEBUG] calling handleUtterance...`);
         handleUtterance(session, pcm, userId);
-      } else {
-        console.log(`[DEBUG] NOT calling handleUtterance - conditions not met`);
-      }
+      } else { console.log(`[DEBUG] NOT calling handleUtterance - conditions not met`); }
     };
     decoder.once("end", finish);
-    decoder.once("error", (e) => {
-      console.log(`[DEBUG] decode error: ${e.message}`);
-      try { opus.unpipe(decoder); opus.destroy(); } catch {}
-      finish();
-    });
+    decoder.once("error", (e) => { console.log(`[DEBUG] decode error: ${e.message}`); try { opus.unpipe(decoder); opus.destroy(); } catch {}; finish(); });
     opus.once("error", (e) => { console.log(`[DEBUG] stream error: ${e.message}`); finish(); });
     opus.pipe(decoder);
   });
@@ -928,6 +978,11 @@ async function join(interaction) {
       guild: channel.guild, channelId: channel.id, music: null,
       busy: false, active: true, listening: new Set(), seen: new Set(),
       followUpUntil: 0, // timestamp لانتهاء وضع المتابعة
+      // Smart Speaker Focus
+      focusedSpeakerId: null,      // userId المتحدث المركز عليه حالياً
+      focusedSpeakerRMS: 0,        // RMS المتحدث المركز عليه
+      focusHoldUntil: 0,           // متى ينتهي التركيز الإجباري
+      lastFocusSwitch: 0,          // آخر مرة تبدل فيها التركيز
     };
     sessions.set(interaction.guildId, session);
     connection.on(VoiceConnectionStatus.Disconnected, async () => {
