@@ -91,7 +91,7 @@ MODELS = list(dict.fromkeys(m for m in _candidates if m))
 VOICE = os.getenv("GEMINI_VOICE", "Charon")  # Puck, Charon, Kore, Fenrir, Aoede, Zephyr...
 WAKE_WORD = os.getenv("WAKE_WORD", "علشكا").strip()  # فارغ = يرد على كل كلام
 LISTEN_ALL = os.getenv("LISTEN_ALL", "1") == "1"  # 1 = يسمع كل من بالروم
-CONVO_TIMEOUT = float(os.getenv("CONVO_TIMEOUT", "15"))  # ثواني السكوت قبل إغلاق المحادثة
+CONVO_TIMEOUT = float(os.getenv("CONVO_TIMEOUT", "10"))  # ثواني السكوت قبل إغلاق المحادثة
 
 SYSTEM = (
     "انت علشكا، صديق ذكي وعفوي تتكلم مثل بشر حقيقي داخل روم صوتي بدسكورد. "
@@ -134,19 +134,16 @@ def _matches_wake(text: str) -> bool:
         "الشكه",
         "علشقا",
         "علشقه",
-        "الشقا",
-        "الشقه",
         "عشكا",
         "عشكه",
         "الاشكا",
+        "عليالشكا",
+        "علىالشكا",
         "علشك",
-        "شكا",
-        "شكه",
         "alshka",
         "ashka",
         "alashka",
         "alshaka",
-        "shka",
     }
     return any(v and (v in t or v in t_ns) for v in variants)
 
@@ -345,6 +342,7 @@ class VoiceSession:
         self.greeted = False
         self.convo_open: bool = False
         self.active_users: dict[int, str] = {}
+        self.turn_woke: bool = False
         self.allow_greeting_audio: bool = False
         self.pending_audio: list[bytes] = []
         self.recent_input_text: str = ""
@@ -399,24 +397,35 @@ class VoiceSession:
     def touch_activity(self):
         self.last_activity = time.monotonic()
 
+    def _turn_allowed(self) -> bool:
+        if not WAKE_WORD or self.allow_greeting_audio or self.turn_woke:
+            return True
+        if not self.convo_open or not self.active_users:
+            return False
+        uid, _ = self._pick_caller()
+        return uid in self.active_users
+
+    def _flush_pending(self):
+        if self.pending_audio:
+            for chunk in self.pending_audio:
+                self._play_audio(chunk)
+            self.pending_audio.clear()
+
     def open_convo(self, reason: str):
         if not WAKE_WORD:
             return
         uid, name = self._pick_caller()
+        self.turn_woke = True
         self.last_activity = time.monotonic()
         if uid is not None:
             is_new = uid not in self.active_users
             self.active_users[uid] = name
             if self.convo_open and is_new:
                 print(f"[محادثة] انضم {name} ({uid}) للمحادثة -> المشاركون: {list(self.active_users.values())}")
-        if self.convo_open:
-            return
-        self.convo_open = True
-        print(f"[محادثة] فتحت محادثة مع {name or '?'} ({uid}) [{reason}]")
-        if self.pending_audio:
-            for chunk in self.pending_audio:
-                self._play_audio(chunk)
-            self.pending_audio.clear()
+        if not self.convo_open:
+            self.convo_open = True
+            print(f"[محادثة] فتحت محادثة مع {name or '?'} ({uid}) [{reason}]")
+        self._flush_pending()
 
     async def run(self):
         try:
@@ -526,6 +535,7 @@ class VoiceSession:
                     bot.sessions.pop(guild.id, None)
                 should_leave = True
             except* _ConvoClosed:
+                self.turn_woke = False
                 self.pending_audio.clear()
                 self.recent_input_text = ""
                 with self.speaker_lock:
@@ -661,28 +671,32 @@ class VoiceSession:
                     if (self.convo_open or woke or not WAKE_WORD) and _matches_leave(self.recent_input_text):
                         self.request_leave("voice_text")
                 if sc.output_transcription and sc.output_transcription.text:
-                    if not WAKE_WORD or self.convo_open or self.allow_greeting_audio:
+                    if self._turn_allowed():
                         print("[البوت]", sc.output_transcription.text)
                 if sc.interrupted:
                     self.player.clear()  # قاطعته، يسكت فوراً
                     self.pending_audio.clear()
                 if sc.model_turn:
+                    allowed = self._turn_allowed()
+                    if allowed and self.pending_audio:
+                        self._flush_pending()
                     for part in sc.model_turn.parts:
                         if part.inline_data and part.inline_data.data:
                             STATS["gemini_audio"] += 1
-                            if not WAKE_WORD or self.convo_open or self.allow_greeting_audio:
+                            if allowed:
                                 if self.convo_open:
                                     self.touch_activity()
                                 self._play_audio(part.inline_data.data)
                             else:
-                                # ننتظر نتحقق هل المستخدم قال "علشكا"؛ اذا لا، نكتم الصوت تماماً
+                                # نكتم الصوت إلا إذا تبيّن إن المتكلم من المشاركين أو نادى "علشكا"
                                 if len(self.pending_audio) < 50:
                                     self.pending_audio.append(part.inline_data.data)
                 if sc.turn_complete:
-                    if self.pending_audio and not self.convo_open:
-                        print(f"[تجاهل] كتمت رد عشوائي | النص المسموع: {self.recent_input_text!r}")
+                    if self.pending_audio and not self._turn_allowed():
+                        print(f"[تجاهل] كتمت رد عشوائي | النص: {self.recent_input_text!r} | المتحدث: {self.last_speaker_name!r}")
                     self.pending_audio.clear()
                     self.recent_input_text = ""
+                    self.turn_woke = False
                     self.allow_greeting_audio = False
 
 
