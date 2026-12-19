@@ -121,9 +121,26 @@ def _matches_wake(text: str) -> bool:
     if not WAKE_WORD or not text:
         return False
     t = _norm_ar(text)
+    t_ns = t.replace(" ", "")
     w = _norm_ar(WAKE_WORD)
-    variants = {w, "علشكا", "الشكا", "علشكه", "الشكه", "alshka", "ashka"}
-    return any(v and v in t for v in variants)
+    variants = {
+        w,
+        w.replace(" ", ""),
+        "علشكا",
+        "الشكا",
+        "علشكه",
+        "الشكه",
+        "علشقا",
+        "علشقه",
+        "الشقا",
+        "الشقه",
+        "علشك",
+        "alshka",
+        "ashka",
+        "alashka",
+        "alshaka",
+    }
+    return any(v and (v in t or v in t_ns) for v in variants)
 
 
 def _matches_leave(text: str) -> bool:
@@ -310,6 +327,9 @@ class VoiceSession:
         self.connected_ok = False
         self.greeted = False
         self.convo_open: bool = False
+        self.allow_greeting_audio: bool = False
+        self.pending_audio: list[bytes] = []
+        self.recent_input_text: str = ""
         self.last_speaker_id: int | None = None
         self.last_speaker_name: str = ""
         self.last_announced_speaker_id: int | None = None
@@ -317,6 +337,14 @@ class VoiceSession:
         self.last_activity: float = 0.0
         self.leave_requested: bool = False
         self.leave_requested_at: float = 0.0
+
+    def _play_audio(self, pcm24k: bytes):
+        self.player.push(pcm24k)
+        if not self.vc.is_playing() and self._ensure_dave_ready():
+            try:
+                self.vc.play(self.player)
+            except Exception as e:
+                print("play error:", repr(e))
 
     def request_leave(self, reason: str):
         if not self.leave_requested:
@@ -337,6 +365,10 @@ class VoiceSession:
         self.convo_open = True
         self.last_activity = time.monotonic()
         print(f"[محادثة] فتحت المحادثة للروم (المنادي: {self.last_speaker_name or '?'}) [{reason}]")
+        if self.pending_audio:
+            for chunk in self.pending_audio:
+                self._play_audio(chunk)
+            self.pending_audio.clear()
 
     async def run(self):
         try:
@@ -393,6 +425,7 @@ class VoiceSession:
                     print(f"[5] Gemini Live session started with {model} ({version})")
                     if not self.greeted:
                         self.greeted = True
+                        self.allow_greeting_audio = True
                         greeting = (
                             f"رحب بالروم بجملة قصيرة جداً بلهجة عراقية وكول انك {WAKE_WORD} وأي واحد يحتاج شي بس يناديك."
                             if WAKE_WORD
@@ -420,6 +453,8 @@ class VoiceSession:
                 should_leave = True
             except* _ConvoClosed:
                 self.last_announced_speaker_id = None
+                self.pending_audio.clear()
+                self.recent_input_text = ""
                 self.player.clear()
             except* Exception as eg:  # الجلسة تنتهي كل كم دقيقة، نعيد الاتصال
                 print("Live session ended:", repr(eg)[:300])
@@ -532,14 +567,18 @@ class VoiceSession:
                 if response.tool_call and response.tool_call.function_calls:
                     for fc in response.tool_call.function_calls:
                         if fc.name == "leave_voice_channel":
-                            self.request_leave(f"tool:{fc.id}")
+                            if not WAKE_WORD or self.convo_open or _matches_wake(self.recent_input_text):
+                                self.request_leave(f"tool:{fc.id}")
+                                resp_payload = {"status": "leaving", "instruction": "ودّع المستخدم بجملة عراقية قصيرة جداً."}
+                            else:
+                                resp_payload = {"status": "ignored", "instruction": "لا تغادر ولا تتكلم لأن المستخدم لم ينادك."}
                             try:
                                 await session.send_tool_response(
                                     function_responses=[
                                         types.FunctionResponse(
                                             id=fc.id,
                                             name=fc.name,
-                                            response={"status": "leaving", "instruction": "ودّع المستخدم بجملة عراقية قصيرة جداً."},
+                                            response=resp_payload,
                                         )
                                     ]
                                 )
@@ -551,29 +590,36 @@ class VoiceSession:
                 if sc.input_transcription and sc.input_transcription.text:
                     txt = sc.input_transcription.text
                     print("[سمعتك]", txt)
-                    woke = WAKE_WORD and _matches_wake(txt)
+                    self.recent_input_text = (self.recent_input_text + " " + txt)[-200:]
+                    woke = WAKE_WORD and _matches_wake(self.recent_input_text)
                     if woke:
                         self.open_convo("wake_word")
-                    if (self.convo_open or woke or not WAKE_WORD) and _matches_leave(txt):
+                    if (self.convo_open or woke or not WAKE_WORD) and _matches_leave(self.recent_input_text):
                         self.request_leave("voice_text")
                 if sc.output_transcription and sc.output_transcription.text:
-                    print("[البوت]", sc.output_transcription.text)
+                    if not WAKE_WORD or self.convo_open or self.allow_greeting_audio:
+                        print("[البوت]", sc.output_transcription.text)
                 if sc.interrupted:
                     self.player.clear()  # قاطعته، يسكت فوراً
+                    self.pending_audio.clear()
                 if sc.model_turn:
                     for part in sc.model_turn.parts:
                         if part.inline_data and part.inline_data.data:
                             STATS["gemini_audio"] += 1
-                            if WAKE_WORD and not self.convo_open and self.last_speaker_id is not None:
-                                self.open_convo("bot_reply")
-                            if self.convo_open:
-                                self.touch_activity()
-                            self.player.push(part.inline_data.data)
-                            if not self.vc.is_playing() and self._ensure_dave_ready():
-                                try:
-                                    self.vc.play(self.player)
-                                except Exception as e:
-                                    print("play error:", repr(e))
+                            if not WAKE_WORD or self.convo_open or self.allow_greeting_audio:
+                                if self.convo_open:
+                                    self.touch_activity()
+                                self._play_audio(part.inline_data.data)
+                            else:
+                                # ننتظر نتحقق هل المستخدم قال "علشكا"؛ اذا لا، نكتم الصوت تماماً
+                                if len(self.pending_audio) < 50:
+                                    self.pending_audio.append(part.inline_data.data)
+                if sc.turn_complete:
+                    if self.pending_audio and not self.convo_open:
+                        print("[تجاهل] تم كتم رد عشوائي (ما حد نادى علشكا)")
+                    self.pending_audio.clear()
+                    self.recent_input_text = ""
+                    self.allow_greeting_audio = False
 
 
 class Bot(discord.Client):
