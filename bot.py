@@ -89,18 +89,21 @@ _candidates = [
 ]
 MODELS = list(dict.fromkeys(m for m in _candidates if m))
 VOICE = os.getenv("GEMINI_VOICE", "Charon")  # Puck, Charon, Kore, Fenrir, Aoede, Zephyr...
-WAKE_WORD = os.getenv("WAKE_WORD", "").strip()  # فارغ = يرد على كل كلام
-LISTEN_ALL = os.getenv("LISTEN_ALL", "0") == "1"  # 1 = يسمع كل من بالروم
+WAKE_WORD = os.getenv("WAKE_WORD", "علشكا").strip()  # فارغ = يرد على كل كلام
+LISTEN_ALL = os.getenv("LISTEN_ALL", "1") == "1"  # 1 = يسمع كل من بالروم
 
 SYSTEM = (
-    "انت مساعد صوتي ذكي مثل اليكسا، تحجي وياي بشكل مباشر بروم صوتي. "
+    "انت مساعد صوتي ذكي مثل أليكسا داخل روم صوتي بدسكورد. "
     "جاوب بلهجة عراقية عفوية وقصيرة (جملة او جملتين) وبصوت طبيعي. "
     "لا تقرأ رموز او ايموجي. اذا انقاطعت اسكت فوراً."
 )
 if WAKE_WORD:
     SYSTEM += (
-        f" لا تجاوب ابداً الا اذا المتكلم ناداك باسم ({WAKE_WORD}). "
-        "اذا ما ناداك، لا تقول شي."
+        f" اسمك هو ({WAKE_WORD}) وممكن ينادوك ({WAKE_WORD}، يا {WAKE_WORD}، الشكا، علشكة، الشكة). "
+        "اذا سألك احد عن اسمك كول اسمي " + WAKE_WORD + ". "
+        "قاعدة صارمة جداً مثل نظام أليكسا: لا ترد ولا تتكلم ولا تصدر اي صوت ابداً "
+        f"الا اذا الشخص اللي يحجي ناداك صراحة باسمك ({WAKE_WORD}). "
+        "اذا الناس بالروم يحجون بيناتهم بدون ما ينادون اسمك، ابقى ساكت تماماً ولا تقول اي شي."
     )
 
 def ensure_opus():
@@ -292,9 +295,12 @@ class VoiceSession:
                     print(f"[5] Gemini Live session started with {model} ({version})")
                     if not self.greeted:
                         self.greeted = True
-                        await session.send_realtime_input(
-                            text="رحب بالمستخدم بجملة قصيرة بلهجة عراقية وكله انك جاهز."
+                        greeting = (
+                            f"رحب بالروم بجملة قصيرة جداً بلهجة عراقية وكول انك {WAKE_WORD} وأي واحد يحتاج شي بس يناديك."
+                            if WAKE_WORD
+                            else "رحب بالمستخدم بجملة قصيرة بلهجة عراقية وكله انك جاهز."
                         )
+                        await session.send_realtime_input(text=greeting)
                     async with asyncio.TaskGroup() as tg:
                         tg.create_task(self.stats_loop())
                         tg.create_task(self.send_loop(session))
