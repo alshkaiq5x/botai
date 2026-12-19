@@ -15,11 +15,15 @@ from google.genai import types
 try:
     import voice_recv_dave
 
-    voice_recv_dave.install()  # يفك تشفير DAVE للصوت الداخل
-    print("DAVE receive patch installed")
+    _ok = voice_recv_dave.install()  # يفك تشفير DAVE للصوت الداخل
+    print("DAVE receive patch installed" if _ok else "!!! DAVE patch NOT active (davey missing?)")
 except Exception as e:
     voice_recv_dave = None
     print("!!! DAVE patch NOT installed:", repr(e))
+
+import logging
+
+logging.getLogger("discord.ext.voice_recv.reader").setLevel(logging.WARNING)
 
 TOKEN = os.environ["DISCORD_TOKEN"]
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
@@ -218,6 +222,16 @@ class VoiceSession:
         while True:
             await asyncio.sleep(5)
             extra = ""
+            try:
+                conn = getattr(self.vc, "_connection", None)
+                ds = getattr(conn, "dave_session", None)
+                extra += (
+                    f" dave_state(session={'yes' if ds else 'NO'},"
+                    f" proto={getattr(conn, 'dave_protocol_version', None)},"
+                    f" ready={getattr(ds, 'ready', None)})"
+                )
+            except Exception:
+                pass
             if voice_recv_dave:
                 try:
                     extra = f" dave={voice_recv_dave.summary()}"
