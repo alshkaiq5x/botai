@@ -35,12 +35,32 @@ def patch_discord_dave_transitions():
     try:
         from discord.gateway import DiscordVoiceWebSocket
         from discord.voice_state import VoiceConnectionState
+        from discord.voice_client import VoiceClient
 
         if getattr(VoiceConnectionState, "_dave02_patched", False):
             return
 
         _orig_send_ready = DiscordVoiceWebSocket.send_transition_ready
         _orig_exec = VoiceConnectionState._execute_transition
+        _orig_send_audio = VoiceClient.send_audio_packet
+
+        def _patched_send_audio(self, data: bytes, *, encode: bool = True):
+            try:
+                return _orig_send_audio(self, data, encode=encode)
+            except ValueError as e:
+                if "NotReady" in str(e):
+                    # أثناء انتقال DAVE مؤقت: نتجاهل هذا الفريم (20ms) بدل ما ينهار ثريد الصوت
+                    conn = getattr(self, "_connection", None)
+                    ds = getattr(conn, "dave_session", None)
+                    if ds is not None and hasattr(ds, "prepare_transition") and hasattr(ds, "execute_transition"):
+                        try:
+                            proto = getattr(conn, "dave_protocol_version", None) or 1
+                            ds.prepare_transition(0, proto)
+                            ds.execute_transition(0)
+                        except Exception:
+                            pass
+                    return
+                raise
 
         async def _patched_send_ready(self, transition_id: int):
             state = getattr(self, "_connection", None)
@@ -68,6 +88,7 @@ def patch_discord_dave_transitions():
 
         DiscordVoiceWebSocket.send_transition_ready = _patched_send_ready
         VoiceConnectionState._execute_transition = _patched_exec
+        VoiceClient.send_audio_packet = _patched_send_audio
         VoiceConnectionState._dave02_patched = True
         print("DAVE 0.2.x transition patch installed")
     except Exception as e:
@@ -316,16 +337,19 @@ def _norm_ar(text: str) -> str:
 def _matches_wake(text: str, target: str = "علشكا") -> bool:
     if not target or not text:
         return False
+    import re
     t = _norm_ar(text)
     t_ns = t.replace(" ", "")
-    
+    # إزالة تكرار الحروف المتتالية مثل "أليكسسا" -> "اليكسا" أو "علشكاا" -> "علشكا"
+    t_dedup = re.sub(r"(.)\1+", r"\1", t_ns)
+
     target_norm = _norm_ar(target)
     if target_norm == "اليكسا":
-        variants = {"اليكسا", "اليكسه", "alexa"}
+        variants = {"اليكسا", "اليكسه", "الكسا", "الكسه", "alexa"}
     else:
         variants = {"علشكا", "علشكه"}
-        
-    return any(v in t or v in t_ns for v in variants)
+
+    return any(v in t or v in t_ns or v in t_dedup for v in variants)
 
 
 def _matches_leave(text: str) -> bool:
