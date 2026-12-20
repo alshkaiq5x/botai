@@ -261,7 +261,6 @@ def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, w
     style_desc = VOICE_STYLES.get(style_key, VOICE_STYLES["عراقي"])
     s = (
         f"انت {wake_word}، صديق ذكي وعفوي تتكلم مثل بشر حقيقي داخل روم صوتي بدسكورد. "
-        "عندك شخصية ثابتة باسمك الحالي، ولازم تلتزم باسمك وما تقلد غير شخصيات أو أسماء نهائياً. "
         + style_desc
         + " لا تقرأ رموز او ايموجي. اذا انقاطعت اسكت فوراً. "
         "عندك أدوات ذكية استخدمها عند الحاجة: "
@@ -273,8 +272,14 @@ def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, w
         "6) remember_user و get_memories: لحفظ وتذكر معلومات الأشخاص بالسيرفر (اسمهم، لعبتهم المفضلة، لقبهم). "
         "7) set_timer: اذا طلبوا منك تضبط مؤقت او منبه بعد مدة معينة (ثواني او دقايق). "
         "8) update_game_score: لإدارة الألعاب والمسابقات الثقافية وحساب نقاط اللاعبين بالروم. "
-        "9) play_youtube: لتشغيل أغنية أو فيديو من يوتيوب مباشرة بالروم الصوتي.)",
-        "وعندك أيضاً بحث جوجل المباشر للأخبار والطقس والمباريات والمعلومات الحديثة."
+        "9) change_bot_settings: لتغيير إعدادات البوت (الصوت لبنت أو رجالي، اللهجة/الأسلوب، مدة السكوت، نغمات التنبيه، وضع النداء، أو حماية المغادرة). "
+        "10) play_youtube: اذا طلبوا منك تشغيل أغنية أو فيديو من يوتيوب (مثل: شغل، شغلي، حط أغنية، اسمعني، شغل فيديو). لا تغني بدالها، شغّلها بالأداة فوراً. "
+        "11) stop_youtube: اذا طلبوا منك توقف الأغنية أو تطفيها أو تسكت الموسيقى (مثل: وقف الأغنية، طفي الأغنية، اوقف الموسيقى، ستوب). "
+        "وعندك أيضاً بحث جوجل المباشر للأخبار والطقس والمباريات والمعلومات الحديثة. "
+        "مهم جداً — التمييز بين اليوتيوب وكلام البشر: "
+        "ميّز بذكاء بين كلام الشخص الحقيقي وبين صوت الأغاني أو اليوتيوب أو الفيديوهات اللي تشتغل بالخلفية أو بالروم. "
+        "اذا سمعت غناء أو كلمات أغنية أو صوت فيديو/يوتيوب يشتغل من مايك أحد أو بالخلفية، لا ترد عليه أبداً ولا تعامله كسؤال موجّه الك. "
+        "رد فقط على كلام الشخص الحقيقي اللي يوجّه الكلام الك."
     )
     if wake_word and wake_mode:
         w_norm = _norm_ar(wake_word)
@@ -338,6 +343,29 @@ def _matches_stop(text: str) -> bool:
         return False
     t = _norm_ar(text)
     phrases = ("اسكت", "سكت", "خلص", "كافي", "انهاء المحادثه", "اغلق المحادثه", "وقف كلام", "stop")
+    return any(p in t for p in phrases)
+
+
+def _matches_stop_music(text: str) -> bool:
+    if not text:
+        return False
+    t = _norm_ar(text)
+    phrases = (
+        "وقف الاغنيه",
+        "اوقف الاغنيه",
+        "طفي الاغنيه",
+        "سكت الاغنيه",
+        "سكر الاغنيه",
+        "اقفل الاغنيه",
+        "وقف الموسيقي",
+        "طفي الموسيقي",
+        "وقف اليوتيوب",
+        "طفي اليوتيوب",
+        "وقف الصوت",
+        "ستوب اغنيه",
+        "stop music",
+        "stop song",
+    )
     return any(p in t for p in phrases)
 
 
@@ -492,19 +520,28 @@ BOT_TOOLS = types.Tool(
                     "beeps_enabled": types.Schema(type=types.Type.BOOLEAN, description="تفعيل أو إيقاف نغمة التنبيه"),
                     "wake_mode": types.Schema(type=types.Type.BOOLEAN, description="true لنظام النداء (علشكا فقط)، false للرد على كل الكلام"),
                     "admin_only_leave": types.Schema(type=types.Type.BOOLEAN, description="تفعيل أو إيقاف حماية المغادرة للمشرفين فقط"),
-                    "only_owner": types.Schema(type=types.Type.BOOLEAN, description="true للرد على صاحب البوت فقط، false للرد على جميع الناس"),
-                    "use_play_youtube": types.Schema(type=types.Type.BOOLEAN, description="تفعيل أو إيقاف تشغيل الأغاني من يوتيوب"),
                 },
             ),
         ),
         types.FunctionDeclaration(
             name="play_youtube",
-            description="بحث وتشغيل أغنية أو فيديو من يوتيوب بالروم الصوتي بدون الحاجة للتسجيل أو الكوكيز. يمكنك أن تطلب: \\\"شكلة أغنية [اسم الأغنية]\\\" أو \\\"شكلة أغنية [اسم الفنان]\\\" أو \\\"شكلة فيديو [العنوان]\\\".",
+            description=(
+                "بحث وتشغيل أغنية أو فيديو من يوتيوب بالروم الصوتي بدون الحاجة للتسجيل أو الكوكيز. "
+                "استدعِ هذه الأداة عندما يطلب المستخدم: شغل أغنية، شغلي، حط أغنية، اسمعني، شغل فيديو، أو أي طلب لتشغيل موسيقى/يوتيوب."
+            ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
-                properties={"query": types.Schema(type=types.Type.STRING, description="اسم الأغنية، الفنان، أو عنوان الفيديو للبحث")},
+                properties={"query": types.Schema(type=types.Type.STRING, description="اسم الأغنية، الفنان، أو عنوان الفيديو المطلوب تشغيله")},
                 required=["query"],
             ),
+        ),
+        types.FunctionDeclaration(
+            name="stop_youtube",
+            description=(
+                "إيقاف الأغنية أو فيديو اليوتيوب المشغّل حالياً بالروم الصوتي. "
+                "استدعِ هذه الأداة عندما يقول المستخدم: وقف الأغنية، طفي الأغنية، سكت الأغنية، اوقف الموسيقى، سكر اليوتيوب، أو ستوب."
+            ),
+            parameters=types.Schema(type=types.Type.OBJECT, properties={}),
         ),
     ],
 )
@@ -515,7 +552,6 @@ def build_live_config(
     voice_name: str = VOICE,
     style_key: str = "عراقي",
     use_search: bool = True,
-    use_play_youtube: bool = False,
     wake_mode: bool = True,
     wake_word: str = "علشكا",
 ) -> types.LiveConnectConfig:
@@ -543,12 +579,15 @@ FRAME_BYTES = 3840  # 20ms من 48kHz ستيريو 16-bit
 
 
 class PlaybackSource(discord.AudioSource):
-    """يشغل صوت Gemini (24kHz مونو) داخل دسكورد (48kHz ستيريو) بشكل مستمر."""
+    """يمزج صوت Gemini (24kHz مونو) مع صوت يوتيوب (48kHz ستيريو) مع خفض تلقائي للموسيقى أثناء كلام البوت."""
 
     def __init__(self):
         self.buf = bytearray()
         self.lock = threading.Lock()
         self.empty_reads = 0
+        self.yt_proc = None
+        self.yt_title: str = ""
+        self.music_volume: float = 0.55
 
     def push(self, pcm24k: bytes):
         pcm24k = pcm24k[: len(pcm24k) // 2 * 2]
@@ -563,18 +602,95 @@ class PlaybackSource(discord.AudioSource):
         with self.lock:
             self.buf.clear()
 
+    def is_playing_music(self) -> bool:
+        with self.lock:
+            return self.yt_proc is not None and self.yt_proc.poll() is None
+
+    def start_music(self, stream_url: str, title: str = ""):
+        import subprocess
+        self.stop_music()
+        ffmpeg_cmd = [
+            "ffmpeg",
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "5",
+            "-i", stream_url,
+            "-vn",
+            "-f", "s16le",
+            "-acodec", "pcm_s16le",
+            "-ar", "48000",
+            "-ac", "2",
+            "-loglevel", "error",
+            "pipe:1",
+        ]
+        proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        with self.lock:
+            self.yt_proc = proc
+            self.yt_title = title
+            self.empty_reads = 0
+
+    def stop_music(self):
+        with self.lock:
+            proc = self.yt_proc
+            self.yt_proc = None
+            self.yt_title = ""
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+
+    def _read_music_frame(self) -> bytes | None:
+        proc = self.yt_proc
+        if proc is None or proc.stdout is None:
+            return None
+        try:
+            data = proc.stdout.read(FRAME_BYTES)
+            if not data:
+                self.stop_music()
+                return None
+            if len(data) < FRAME_BYTES:
+                data = data + b"\x00" * (FRAME_BYTES - len(data))
+            return data
+        except Exception:
+            self.stop_music()
+            return None
+
     def read(self) -> bytes:
+        voice_chunk = None
         with self.lock:
             if len(self.buf) >= FRAME_BYTES:
                 self.empty_reads = 0
-                chunk = bytes(self.buf[:FRAME_BYTES])
+                voice_chunk = bytes(self.buf[:FRAME_BYTES])
                 del self.buf[:FRAME_BYTES]
-                return chunk
-            if self.buf:
+            elif self.buf:
                 self.empty_reads = 0
-                chunk = bytes(self.buf) + b"\x00" * (FRAME_BYTES - len(self.buf))
+                voice_chunk = bytes(self.buf) + b"\x00" * (FRAME_BYTES - len(self.buf))
                 self.buf.clear()
-                return chunk
+
+        music_chunk = self._read_music_frame()
+
+        if voice_chunk is not None and music_chunk is not None:
+            # خفض صوت اليوتيوب تلقائياً أثناء كلام البوت حتى يكون كلامه واضحاً
+            v = np.frombuffer(voice_chunk, dtype=np.int16).astype(np.float32)
+            m = np.frombuffer(music_chunk, dtype=np.int16).astype(np.float32) * (self.music_volume * 0.25)
+            mixed = np.clip(v + m, -32768, 32767).astype(np.int16)
+            return mixed.tobytes()
+
+        if voice_chunk is not None:
+            return voice_chunk
+
+        if music_chunk is not None:
+            m = np.frombuffer(music_chunk, dtype=np.int16).astype(np.float32) * self.music_volume
+            return np.clip(m, -32768, 32767).astype(np.int16).tobytes()
+
+        with self.lock:
             self.empty_reads += 1
             if self.empty_reads <= 25:  # نصف ثانية سكوت قبل ما نوقف (يمنع التقطيع)
                 return b"\x00" * FRAME_BYTES
@@ -584,64 +700,43 @@ class PlaybackSource(discord.AudioSource):
         return False
 
 
-class YouTubePlaybackSource(discord.AudioSource):
-    """تشغيل صوت من يوتيوب مباشرة."""
+def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | None]:
+    """استخراج رابط الصوت المباشر من يوتيوب بدون كوكيز عبر yt-dlp."""
+    try:
+        import yt_dlp
+    except ImportError:
+        return None, None, "مكتبة yt-dlp غير مثبتة"
 
-    def __init__(self, query: str):
-        self.buf = bytearray()
-        self.lock = threading.Lock()
-        self.finished = False
-        self.query = query
-        self.process = None
-        self._load_audio()
-
-    def _load_audio(self):
-        """تحميل صوت يوتيوب باستخدام yt-dlp."""
-        import subprocess
-        try:
-            # الحصول على أفضل URL صوتي
-            cmd = [
-                "yt-dlp", "-g", "-f", "bestaudio[height<=720]",
-                "--no-warnings", f"ytsearch:{self.query}"
-            ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-            if result.returncode != 0 or not result.stdout.strip():
-                self.finished = True
-                return
-            url = result.stdout.strip().split('\n')[0]
-            # تحميل وتحويل الصوت إلى 48kHz stereo
-            ffmpeg_cmd = [
-                "ffmpeg", "-ss", "0", "-i", url,
-                "-t", "180",  # حد أقصى 3 دقائق
-                "-f", "s16le", "-acodec", "pcm_s16le",
-                "-ar", "48000", "-ac", "2",
-                "-"
-            ]
-            self.process = subprocess.Popen(
-                ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-            )
-        except Exception as e:
-            self.finished = True
-
-    def push(self, pcm24k: bytes):
-        pass
-
-    def read(self) -> bytes:
-        with self.lock:
-            if self.finished or self.process is None:
-                return b""
-            try:
-                data = self.process.stdout.read(3840)
-                if not data:
-                    self.finished = True
-                    return b""
-                return data
-            except Exception:
-                self.finished = True
-                return b""
-
-    def is_opus(self) -> bool:
-        return False
+    search_target = query if query.startswith(("http://", "https://")) else f"ytsearch1:{query}"
+    ydl_opts = {
+        "format": "bestaudio/best",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "default_search": "ytsearch1",
+        "extract_flat": False,
+        "extractor_args": {"youtube": {"player_client": ["android", "ios", "web_embedded"]}},
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(search_target, download=False)
+            if not info:
+                return None, None, "لم يتم العثور على نتائج"
+            if "entries" in info and info["entries"]:
+                info = info["entries"][0]
+            if not info:
+                return None, None, "لم يتم العثور على نتائج"
+            stream_url = info.get("url")
+            if not stream_url and info.get("formats"):
+                audio_fmts = [f for f in info["formats"] if f.get("acodec") != "none" and f.get("url")]
+                if audio_fmts:
+                    stream_url = audio_fmts[-1]["url"]
+            title = info.get("title") or query
+            if not stream_url:
+                return None, None, "تعذّر استخراج رابط الصوت"
+            return stream_url, title, None
+    except Exception as e:
+        return None, None, str(e)
 
 
 class GeminiSink(voice_recv.AudioSink):
@@ -660,7 +755,9 @@ class GeminiSink(voice_recv.AudioSink):
     def write(self, user, data):
         if user is None or getattr(user, "bot", False):
             return
-        if not LISTEN_ALL and user.id != self.owner_id:
+        if self.voice_session.only_owner and user.id not in (self.owner_id, OWNER_ID):
+            return
+        if not LISTEN_ALL and user.id not in (self.owner_id, OWNER_ID):
             return
         STATS["mic_packets"] += 1
         a = np.frombuffer(data.pcm, dtype=np.int16)
@@ -692,9 +789,9 @@ class VoiceSession:
         self.player = PlaybackSource()
         self.model_idx = 0
         self.connected_ok = False
+        self.greeted = False
         cfg = load_bot_settings()
         self.use_search = cfg.get("use_search", True)
-        self.use_play_youtube = cfg.get("use_play_youtube", True)
         self.voice_name: str = str(cfg.get("voice", VOICE))
         self.style_key: str = str(cfg.get("style", "عراقي"))
         self.convo_timeout: float = float(cfg.get("convo_timeout", CONVO_TIMEOUT))
@@ -703,8 +800,6 @@ class VoiceSession:
         self.only_owner: bool = bool(cfg.get("only_owner", False))
         self.wake_word: str = str(cfg.get("wake_word", WAKE_WORD))
         self.wake_mode: bool = bool(cfg.get("wake_mode", bool(WAKE_WORD)))
-        self.use_search = cfg.get("use_search", True)
-        self.use_play_youtube = cfg.get("use_play_youtube", True)
         self.scores: dict[str, int] = {}
         self.active_timers: list[asyncio.Task] = []
         self.convo_open: bool = False
@@ -731,12 +826,15 @@ class VoiceSession:
             except Exception as e:
                 print("play error:", repr(e))
 
+    def _is_controller(self, uid: int | None) -> bool:
+        return uid is not None and uid in (self.owner_id, OWNER_ID)
+
     def _is_authorized_to_leave(self, uid: int | None) -> bool:
         if not self.admin_only_leave:
             return True
         if uid is None:
             return False
-        if uid == self.owner_id:
+        if self._is_controller(uid):
             return True
         guild = getattr(self.vc, "guild", None)
         member = guild.get_member(uid) if guild else None
@@ -759,8 +857,6 @@ class VoiceSession:
         return True
 
     def _wake_active(self) -> bool:
-        if self.only_owner:
-            return True
         return bool(self.wake_word) and self.wake_mode
 
     def request_close_convo(self, reason: str):
@@ -817,16 +913,10 @@ class VoiceSession:
                 denied.append("admin_only_leave")
 
         if args.get("only_owner") is not None:
-            if bypass_auth or caller_uid == self.owner_id:
+            if bypass_auth:
                 updates["only_owner"] = bool(args["only_owner"])
             else:
                 denied.append("only_owner")
-
-        if args.get("use_play_youtube") is not None:
-            if bypass_auth or caller_uid == self.owner_id:
-                updates["use_play_youtube"] = bool(args["use_play_youtube"])
-            else:
-                denied.append("use_play_youtube")
 
         saved = save_bot_settings(updates) if updates else load_bot_settings()
         # تطبيق التغييرات على كل جلسات البوت النشطة فوراً
@@ -839,8 +929,6 @@ class VoiceSession:
             sess.beeps_enabled = bool(saved.get("beeps_enabled", True))
             sess.only_owner = bool(saved.get("only_owner", False))
             sess.wake_mode = bool(saved.get("wake_mode", bool(WAKE_WORD)))
-            sess.use_search = saved.get("use_search", True)
-            sess.use_play_youtube = saved.get("use_play_youtube", True)
             if need_reconnect:
                 sess.reconnect_requested = True
         if updates:
@@ -885,7 +973,7 @@ class VoiceSession:
         self.active_timers.clear()
 
     def note_speaker(self, user, energy: float = 200.0):
-        if self.only_owner and user.id != self.owner_id:
+        if self.only_owner and not self._is_controller(user.id):
             return
         now = time.monotonic()
         name = getattr(user, "display_name", str(user.id))
@@ -916,12 +1004,43 @@ class VoiceSession:
         self.last_activity = time.monotonic()
 
     def _turn_allowed(self) -> bool:
-        if not self._wake_active() or self.allow_greeting_audio or self.turn_woke:
+        if self.allow_greeting_audio or self.turn_woke:
+            return True
+        # أثناء تشغيل موسيقى يوتيوب: لا نرد بدون نداء صريح أو محادثة مفتوحة حتى ما يرد على كلمات الأغنية
+        if self.player.is_playing_music():
+            if not self.convo_open or not self.active_users:
+                return False
+            uid, _ = self._pick_caller()
+            return uid in self.active_users
+        if not self._wake_active():
             return True
         if not self.convo_open or not self.active_users:
             return False
         uid, _ = self._pick_caller()
         return uid in self.active_users
+
+    async def play_youtube_query(self, query: str) -> tuple[bool, str]:
+        stream_url, title, err = await asyncio.to_thread(_extract_youtube_audio, query)
+        if err or not stream_url:
+            print(f"[يوتيوب] خطأ: {err}")
+            return False, err or "فشل البحث في يوتيوب"
+        try:
+            self.player.start_music(stream_url, title or query)
+            if not self.vc.is_playing() and self._ensure_dave_ready():
+                self.vc.play(self.player)
+            print(f"[يوتيوب] جاري تشغيل: {title}")
+            return True, title or query
+        except Exception as e:
+            print(f"[يوتيوب] خطأ تشغيل: {e!r}")
+            self.player.stop_music()
+            return False, str(e)
+
+    def stop_youtube_music(self) -> bool:
+        was_playing = self.player.is_playing_music()
+        self.player.stop_music()
+        if was_playing:
+            print("[يوتيوب] تم إيقاف الأغنية")
+        return was_playing
 
     def _flush_pending(self):
         if self.pending_audio:
@@ -1037,7 +1156,6 @@ class VoiceSession:
                     voice_name=self.voice_name,
                     style_key=self.style_key,
                     use_search=self.use_search,
-                    use_play_youtube=True,
                     wake_mode=self.wake_mode,
                     wake_word=self.wake_word,
                 )
@@ -1065,6 +1183,7 @@ class VoiceSession:
             except* _LeaveRoom:
                 print("[مغادرة] جاري الخروج من الروم الصوتي...")
                 self._cancel_timers()
+                self.player.stop_music()
                 self.player.clear()
                 try:
                     if self.vc.is_connected():
@@ -1277,27 +1396,26 @@ class VoiceSession:
             return {"scores": dict(sorted(self.scores.items(), key=lambda kv: kv[1], reverse=True))}
 
         if name == "change_bot_settings":
-            # إذا طلب "رد بس علي" أو "حصر الرد"، نترجمها لـ only_owner=True
-            raw_only = args.get("only_owner")
-            if raw_only is None:
-                txt = _norm_ar(str(args).lower())
-                if any(k in txt for k in ("رد بس علي", "بس اني", "فقط اني", "تجاهل الباقين")):
-                    args["only_owner"] = True
-                elif any(k in txt for k in ("رد على الكل", "الكل يحجون", "اسمع الكل")):
-                    args["only_owner"] = False
+            # تغيير وضع الرد (الكل / المطور فقط) محصور بأوامر البوت ولوحة التحكم فقط
+            args.pop("only_owner", None)
+            if not self._is_controller(caller_uid):
+                return {"status": "denied", "instruction": "اعتذر بلطف وگول إن تغيير الإعدادات فقط للمطور أو الشخص اللي صعّدك للروم."}
             return self.apply_settings_update(args, caller_uid=caller_uid)
 
         if name == "play_youtube":
             query = str(args.get("query", "")).strip()
             if not query:
-                return {"status": "error", "reason": "الرابط أو اسم الأغنية فارغ"}
-            # تشغيل الأغنية مباشرة
-            yt_source = YouTubePlaybackSource(query)
-            if yt_source.finished:
-                return {"status": "error", "reason": "فشل البحث أو تحميل الأغنية"}
-            self.player.clear()
-            self.vc.play(yt_source)
-            return {"status": "playing", "query": query}
+                return {"status": "error", "reason": "اسم الأغنية أو الرابط فارغ"}
+            ok, title_or_err = await self.play_youtube_query(query)
+            if not ok:
+                return {"status": "error", "reason": title_or_err}
+            return {"status": "playing", "title": title_or_err, "instruction": f"گول بجملة قصيرة جداً إنك شغّلت ({title_or_err})."}
+
+        if name == "stop_youtube":
+            stopped = self.stop_youtube_music()
+            if stopped:
+                return {"status": "stopped", "instruction": "گول بجملة قصيرة جداً تم إيقاف الأغنية."}
+            return {"status": "not_playing", "instruction": "گول ماكو أغنية تشتغل حالياً."}
 
         return {"status": "unknown_tool"}
 
@@ -1330,6 +1448,10 @@ class VoiceSession:
                     woke = wake_on and _matches_wake(self.recent_input_text, self.wake_word)
                     if woke:
                         self.open_convo("wake_word")
+                    if self.player.is_playing_music() and _matches_stop_music(self.recent_input_text):
+                        self.stop_youtube_music()
+                        self.recent_input_text = ""
+                        continue
                     if (self.convo_open or woke or not wake_on) and _matches_stop(self.recent_input_text):
                         self.request_close_convo("voice_stop")
                         continue
@@ -1409,18 +1531,204 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         pass
 
 
-@bot.tree.command(name="join", description="ادخل الروم الصوتي وابدأ احجي وياك")
+class PlaySongModal(discord.ui.Modal, title="🎵 تشغيل أغنية من يوتيوب"):
+    query = discord.ui.TextInput(
+        label="اسم الأغنية أو رابط يوتيوب",
+        placeholder="مثال: سيف نبيل عشك موت",
+        required=True,
+        max_length=150,
+    )
+
+    def __init__(self, guild_id: int):
+        super().__init__()
+        self.guild_id = guild_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        sess = bot.session_objs.get(self.guild_id)
+        if not sess:
+            return await interaction.response.send_message("البوت مو موجود بروم صوتي حالياً.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        ok, info = await sess.play_youtube_query(str(self.query.value).strip())
+        if ok:
+            await interaction.followup.send(f"🎵 جاري تشغيل: **{info}**", ephemeral=True)
+        else:
+            await interaction.followup.send(f"❌ ما گدرت أشغّل الأغنية: `{info}`", ephemeral=True)
+
+
+class ControlPanelView(discord.ui.View):
+    """لوحة تحكم بأزرار تفاعلية (كيبورد أونلاين) داخل شات الروم الصوتي."""
+
+    def __init__(self, guild_id: int):
+        super().__init__(timeout=None)
+        self.guild_id = guild_id
+        self._sync_labels()
+
+    def _get_sess(self) -> VoiceSession | None:
+        return bot.session_objs.get(self.guild_id)
+
+    def _sync_labels(self):
+        cfg = load_bot_settings()
+        sess = self._get_sess()
+        only_owner = sess.only_owner if sess else bool(cfg.get("only_owner", False))
+        wake_word = sess.wake_word if sess else str(cfg.get("wake_word", WAKE_WORD))
+        wake_mode = sess.wake_mode if sess else bool(cfg.get("wake_mode", True))
+
+        self.btn_owner_mode.label = "👑 الرد: للمطور فقط" if only_owner else "👥 الرد: للكل"
+        self.btn_owner_mode.style = discord.ButtonStyle.danger if only_owner else discord.ButtonStyle.success
+        self.btn_voice_toggle.label = f"🔊 الصوت: {wake_word}"
+        self.btn_wake_toggle.label = "🎙️ النداء: بالاسم" if wake_mode else "🎙️ النداء: مفتوح"
+
+    def build_embed(self) -> discord.Embed:
+        cfg = load_bot_settings()
+        sess = self._get_sess()
+        only_owner = sess.only_owner if sess else bool(cfg.get("only_owner", False))
+        wake_word = sess.wake_word if sess else str(cfg.get("wake_word", WAKE_WORD))
+        voice = sess.voice_name if sess else str(cfg.get("voice", VOICE))
+        wake_mode = sess.wake_mode if sess else bool(cfg.get("wake_mode", True))
+        now_playing = sess.player.yt_title if (sess and sess.player.is_playing_music()) else "لا يوجد"
+        emb = discord.Embed(
+            title=f"🎛️ لوحة تحكم {wake_word}",
+            description="تحكّم بالبوت مباشرة من الأزرار بدون كتابة أوامر (فقط للمطور أو اللي صعّد البوت).",
+            color=discord.Color.blurple(),
+        )
+        emb.add_field(name="الاسم / الصوت", value=f"{wake_word} ({voice})", inline=True)
+        emb.add_field(name="وضع الرد", value="👑 المطور فقط" if only_owner else "👥 الكل", inline=True)
+        emb.add_field(name="نظام النداء", value="بالاسم فقط" if wake_mode else "مفتوح", inline=True)
+        emb.add_field(name="🎵 يوتيوب حالياً", value=now_playing, inline=False)
+        return emb
+
+    async def _check_auth(self, interaction: discord.Interaction) -> VoiceSession | None:
+        sess = self._get_sess()
+        if not sess:
+            await interaction.response.send_message("البوت مو صاعد بروم صوتي حالياً.", ephemeral=True)
+            return None
+        if not sess._is_controller(interaction.user.id):
+            await interaction.response.send_message("🔒 التحكم فقط للمطور أو الشخص اللي صعّد البوت بالروم.", ephemeral=True)
+            return None
+        return sess
+
+    @discord.ui.button(label="👥 الرد: للكل", style=discord.ButtonStyle.success, row=0)
+    async def btn_owner_mode(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        new_val = not sess.only_owner
+        sess.apply_settings_update({"only_owner": new_val}, bypass_auth=True)
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="🔊 الصوت: علشكا", style=discord.ButtonStyle.primary, row=0)
+    async def btn_voice_toggle(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        is_female = _norm_ar(sess.wake_word) == "اليكسا"
+        target_voice = "رجالي" if is_female else "بنت"
+        sess.apply_settings_update({"voice": target_voice}, bypass_auth=True)
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="🎙️ النداء: بالاسم", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_wake_toggle(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        sess.apply_settings_update({"wake_mode": not sess.wake_mode}, bypass_auth=True)
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="🎵 شغّل أغنية", style=discord.ButtonStyle.primary, row=1)
+    async def btn_play_yt(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        await interaction.response.send_modal(PlaySongModal(self.guild_id))
+
+    @discord.ui.button(label="⏹️ وقف الأغنية", style=discord.ButtonStyle.secondary, row=1)
+    async def btn_stop_yt(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        stopped = sess.stop_youtube_music()
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        if not stopped:
+            await interaction.followup.send("ماكو أغنية تشتغل حالياً.", ephemeral=True)
+
+    @discord.ui.button(label="🔇 اسكت", style=discord.ButtonStyle.secondary, row=1)
+    async def btn_quiet(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        sess.request_close_convo("panel")
+        await interaction.response.send_message("🔇 تم إغلاق المحادثة والرجوع لوضع الانتظار.", ephemeral=True)
+
+    @discord.ui.button(label="🚪 خروج", style=discord.ButtonStyle.danger, row=1)
+    async def btn_leave(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        sess.player.stop_music()
+        sess.request_leave("panel", caller_uid=interaction.user.id)
+        await interaction.response.send_message("👋 جاري الخروج من الروم...", ephemeral=True)
+
+
+@bot.tree.command(name="join", description="ادخل الروم الصوتي وافتح لوحة التحكم")
 async def join(interaction: discord.Interaction):
     if not interaction.user.voice or not interaction.user.voice.channel:
         return await interaction.response.send_message("ادخل روم صوتي اول.", ephemeral=True)
     if interaction.guild.voice_client:
         return await interaction.response.send_message("انا موجود بروم هسه.", ephemeral=True)
     await interaction.response.defer()
-    vc = await interaction.user.voice.channel.connect(cls=voice_recv.VoiceRecvClient)
+    vch = interaction.user.voice.channel
+    vc = await vch.connect(cls=voice_recv.VoiceRecvClient)
     session = VoiceSession(vc, interaction.user.id, text_channel=interaction.channel)
     bot.session_objs[interaction.guild.id] = session
     bot.sessions[interaction.guild.id] = asyncio.create_task(session.run())
-    await interaction.followup.send("هلا! ناديني بـ **علشكا** وأنا أرد عليك 🎙️")
+    view = ControlPanelView(interaction.guild.id)
+    emb = view.build_embed()
+    # إرسال لوحة التحكم (الكيبورد الأونلاين) داخل شات الروم الصوتي مباشرة
+    sent_in_vc = False
+    try:
+        if hasattr(vch, "send"):
+            await vch.send(embed=emb, view=view)
+            sent_in_vc = True
+    except Exception as e:
+        print("panel send in vc err:", repr(e))
+    if sent_in_vc:
+        await interaction.followup.send(f"هلا! دخلت الروم **{vch.name}** وأرسلت لوحة التحكم داخل شات الروم 🎙️")
+    else:
+        await interaction.followup.send(f"هلا! ناديني بـ **{session.wake_word}** وأنا أرد عليك 🎙️", embed=emb, view=view)
+
+
+@bot.tree.command(name="panel", description="عرض لوحة التحكم (الكيبورد الأونلاين) للروم الحالي")
+async def panel(interaction: discord.Interaction):
+    sess = bot.session_objs.get(interaction.guild.id)
+    if not sess:
+        return await interaction.response.send_message("البوت مو صاعد بروم صوتي حالياً. استخدم `/join` أولاً.", ephemeral=True)
+    view = ControlPanelView(interaction.guild.id)
+    await interaction.response.send_message(embed=view.build_embed(), view=view)
+
+
+@bot.tree.command(name="mode", description="تحديد منو يرد عليه البوت (الكل أو المطور فقط)")
+@app_commands.choices(
+    target=[
+        app_commands.Choice(name="👥 الرد على الكل", value="all"),
+        app_commands.Choice(name="👑 الرد على المطور/اللي صعّد البوت فقط", value="owner"),
+    ]
+)
+async def reply_mode(interaction: discord.Interaction, target: app_commands.Choice[str]):
+    sess = bot.session_objs.get(interaction.guild.id)
+    is_allowed = (interaction.user.id == OWNER_ID) or (sess is not None and sess._is_controller(interaction.user.id))
+    if not is_allowed:
+        return await interaction.response.send_message("🔒 هذا الأمر للمطور أو الشخص اللي صعّد البوت فقط.", ephemeral=True)
+    only_owner = target.value == "owner"
+    if sess:
+        sess.apply_settings_update({"only_owner": only_owner}, bypass_auth=True)
+    else:
+        save_bot_settings({"only_owner": only_owner})
+    msg = "👑 تم تحويل الرد إلى **المطور/اللي صعّد البوت فقط**." if only_owner else "👥 تم تحويل الرد إلى **الجميع**."
+    await interaction.response.send_message(msg)
 
 
 @bot.tree.command(name="leave", description="اطلع من الروم الصوتي")
@@ -1431,6 +1739,8 @@ async def leave(interaction: discord.Interaction):
     sess = bot.session_objs.get(interaction.guild.id)
     if sess and not sess._is_authorized_to_leave(interaction.user.id):
         return await interaction.response.send_message("فقط المشرف أو الشخص اللي دخّلني يگدر يطلعني.", ephemeral=True)
+    if sess:
+        sess.player.stop_music()
     bot.session_objs.pop(interaction.guild.id, None)
     task = bot.sessions.pop(interaction.guild.id, None)
     if task:
@@ -1489,9 +1799,11 @@ async def protect(interaction: discord.Interaction, state: app_commands.Choice[s
 async def show_settings(interaction: discord.Interaction):
     cfg = load_bot_settings()
     lines = [
+        f"• **الاسم الحالي:** {cfg.get('wake_word', WAKE_WORD)}",
         f"• **الصوت:** {cfg.get('voice')}",
         f"• **اللهجة/الأسلوب:** {cfg.get('style')}",
-        f"• **نظام النداء (علشكا):** {'مفعّل' if cfg.get('wake_mode') else 'مطفّي (يرد على الكل)'}",
+        f"• **وضع الرد:** {'المطور/اللي صعّده فقط 👑' if cfg.get('only_owner') else 'الجميع 👥'}",
+        f"• **نظام النداء:** {'مفعّل (بالاسم فقط)' if cfg.get('wake_mode') else 'مطفّي (يرد على الكل)'}",
         f"• **مدة السكوت:** {cfg.get('convo_timeout')} ثانية",
         f"• **نغمات التنبيه:** {'مفعّلة' if cfg.get('beeps_enabled') else 'مطفّية'}",
         f"• **حماية المغادرة:** {'للمشرفين فقط 🔒' if cfg.get('admin_only_leave') else 'مفتوحة للكل 🔓'}",
