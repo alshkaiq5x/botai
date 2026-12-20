@@ -119,6 +119,7 @@ DEFAULT_SETTINGS = {
     "admin_only_leave": ADMIN_ONLY_LEAVE,
     "beeps_enabled": True,
     "wake_mode": bool(WAKE_WORD),
+    "wake_word": WAKE_WORD,
 }
 
 
@@ -147,26 +148,37 @@ def save_bot_settings(updates: dict) -> dict:
     return cfg
 
 
-def resolve_voice_name(raw: str | None) -> str | None:
+def resolve_voice_name(raw: str | None) -> tuple[str | None, str | None]:
     if not raw:
-        return None
+        return None, None
     s = _norm_ar(str(raw).strip())
-    for v in AVAILABLE_VOICES:
-        if v.lower() == s:
-            return v
+    # اختيار الصوت بناءً على الوصف
+    v_name = None
+    new_name = None
+    
     if any(k in s for k in ("بنت", "بنات", "نسائ", "انثي", "انث", "مراه", "امراه", "female", "girl", "woman")):
+        new_name = "اليكسا"
         if any(k in s for k in ("ناعم", "هادي", "هادئ", "soft")):
-            return "Aoede"
-        if any(k in s for k in ("حيوي", "نشيط", "مرح")):
-            return "Zephyr"
-        return "Kore"
-    if any(k in s for k in ("رجال", "رجل", "ولد", "شاب", "ذكر", "male", "boy", "man")):
+            v_name = "Aoede"
+        elif any(k in s for k in ("حيوي", "نشيط", "مرح")):
+            v_name = "Zephyr"
+        else:
+            v_name = "Kore"
+    elif any(k in s for k in ("رجال", "رجل", "ولد", "شاب", "ذكر", "male", "boy", "man")):
+        new_name = "علشكا"
         if any(k in s for k in ("عميق", "خشن", "فخم", "deep")):
-            return "Fenrir"
-        if any(k in s for k in ("حيوي", "مرح", "نشيط")):
-            return "Puck"
-        return "Charon"
-    return None
+            v_name = "Fenrir"
+        elif any(k in s for k in ("حيوي", "مرح", "نشيط")):
+            v_name = "Puck"
+        else:
+            v_name = "Charon"
+    else:
+        # إذا طلب اسم صوت محدد بدون وصف
+        for v in AVAILABLE_VOICES:
+            if v.lower() == s:
+                v_name = v
+                break
+    return v_name, new_name
 
 
 def resolve_style_key(raw: str | None) -> str | None:
@@ -241,10 +253,10 @@ CLOSE_BEEP = _make_chime((660.0, 440.0), 0.06, 0.10)      # نغمة إغلاق 
 TIMER_BEEP = _make_chime((880.0, 1175.0, 880.0, 1175.0), 0.09, 0.20)  # نغمة انتهاء المؤقت
 
 
-def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True) -> str:
+def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, wake_word: str = "علشكا") -> str:
     style_desc = VOICE_STYLES.get(style_key, VOICE_STYLES["عراقي"])
     s = (
-        "انت علشكا، صديق ذكي وعفوي تتكلم مثل بشر حقيقي داخل روم صوتي بدسكورد. "
+        f"انت {wake_word}، صديق ذكي وعفوي تتكلم مثل بشر حقيقي داخل روم صوتي بدسكورد. "
         + style_desc
         + " لا تقرأ رموز او ايموجي. اذا انقاطعت اسكت فوراً. "
         "عندك أدوات ذكية استخدمها عند الحاجة: "
@@ -259,15 +271,21 @@ def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True) -
         "9) change_bot_settings: لتغيير أي إعداد بكامل البوت وحفظه دائماً (تغيير الصوت لبنت أو رجالي، اللهجة/الأسلوب، مدة السكوت، نغمات التنبيه، وضع النداء، أو حماية المغادرة). "
         "وعندك أيضاً بحث جوجل المباشر للأخبار والطقس والمباريات والمعلومات الحديثة."
     )
-    if WAKE_WORD and wake_mode:
+    if wake_word and wake_mode:
+        w_norm = _norm_ar(wake_word)
+        if w_norm == "اليكسا":
+            vars_str = "(اليكسا، اليكسة، أليكسا، Alexa)"
+        else:
+            vars_str = "(علشكا، علشكه، علشكة)"
+
         s += (
-            " اسمك هو (علشكا) وممكن ينادوك فقط بـ (علشكا، علشكه، علشكة). "
-            "اذا سألك احد عن اسمك كول اسمي علشكا. "
+            f" اسمك هو ({wake_word}) وممكن ينادوك فقط بـ {vars_str}. "
+            f"اذا سألك احد عن اسمك كول اسمي {wake_word}. "
             "تعمل بذكاء مثل بشر حقيقي بالروم مع نظام أليكسا: "
-            "1) في وضع الانتظار: لا تتكلم ولا ترد ولا تصدر اي صوت ابداً الا اذا ناداك شخص باسمك (علشكا / علشكه / علشكة). "
+            f"1) في وضع الانتظار: لا تتكلم ولا ترد ولا تصدر اي صوت ابداً الا اذا ناداك شخص باسمك {vars_str}. "
             "اذا الناس يحجون بيناتهم بدون ما ينادوك، ابقى ساكت تماماً. "
-            "2) بمجرد ما يناديك شخص باسمك (علشكا / علشكه / علشكة)، افتح محادثة وياه وتكلم معه بشكل طبيعي بدون ما يحتاج يعيد اسمك. "
-            "3) اذا أكثر من شخص ناداك باسمك (علشكا / علشكه / علشكة) او انضم للحديث معك، تفاعل وياهم كلهم بذكاء مثل بشر حقيقي قاعد ويا أصدقائه — "
+            f"2) بمجرد ما يناديك شخص باسمك {vars_str}، افتح محادثة وياه وتكلم معه بشكل طبيعي بدون ما يحتاج يعيد اسمك. "
+            f"3) اذا أكثر من شخص ناداك باسمك {vars_str} او انضم للحديث معك، تفاعل وياهم كلهم بذكاء مثل بشر حقيقي قاعد ويا أصدقائه — "
             "تجاوب كل واحد على كلامه وتميّز بينهم بلطف وعفوية، واذا صار كلام جانبي مو موجّه الك لا تقاطعهم."
         )
     return s
@@ -277,12 +295,18 @@ def _norm_ar(text: str) -> str:
     return text.lower().replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ة", "ه").replace("ى", "ي")
 
 
-def _matches_wake(text: str) -> bool:
-    if not WAKE_WORD or not text:
+def _matches_wake(text: str, target: str = "علشكا") -> bool:
+    if not target or not text:
         return False
     t = _norm_ar(text)
     t_ns = t.replace(" ", "")
-    variants = {"علشكا", "علشكه"}  # علشكة تتحول تلقائياً إلى علشكه بعد _norm_ar
+    
+    target_norm = _norm_ar(target)
+    if target_norm == "اليكسا":
+        variants = {"اليكسا", "اليكسه", "alexa"}
+    else:
+        variants = {"علشكا", "علشكه"}
+        
     return any(v in t or v in t_ns for v in variants)
 
 
@@ -476,8 +500,9 @@ def build_live_config(
     style_key: str = "عراقي",
     use_search: bool = True,
     wake_mode: bool = True,
+    wake_word: str = "علشكا",
 ) -> types.LiveConnectConfig:
-    sys_text = build_system_prompt(style_key, wake_mode=wake_mode) + ("\n" + room_context if room_context else "")
+    sys_text = build_system_prompt(style_key, wake_mode=wake_mode, wake_word=wake_word) + ("\n" + room_context if room_context else "")
     tools = [BOT_TOOLS]
     if use_search:
         tools.append(types.Tool(google_search=types.GoogleSearch()))
@@ -599,6 +624,7 @@ class VoiceSession:
         self.admin_only_leave: bool = bool(cfg.get("admin_only_leave", ADMIN_ONLY_LEAVE))
         self.beeps_enabled: bool = bool(cfg.get("beeps_enabled", True))
         self.wake_mode: bool = bool(cfg.get("wake_mode", bool(WAKE_WORD)))
+        self.wake_word: str = str(cfg.get("wake_word", WAKE_WORD))
         self.scores: dict[str, int] = {}
         self.active_timers: list[asyncio.Task] = []
         self.convo_open: bool = False
@@ -672,10 +698,15 @@ class VoiceSession:
         denied: list[str] = []
 
         if args.get("voice"):
-            v = resolve_voice_name(args.get("voice"))
+            v, n = resolve_voice_name(args.get("voice"))
             if v:
                 updates["voice"] = v
                 need_reconnect = True
+                if n:
+                    updates["wake_word"] = n
+        
+        if args.get("wake_word"):
+            updates["wake_word"] = str(args["wake_word"]).strip()
 
         if args.get("style"):
             st = resolve_style_key(args.get("style"))
@@ -707,6 +738,7 @@ class VoiceSession:
         # تطبيق التغييرات على كل جلسات البوت النشطة فوراً
         for sess in list(bot.session_objs.values()):
             sess.voice_name = str(saved.get("voice", VOICE))
+            sess.wake_word = str(saved.get("wake_word", WAKE_WORD))
             sess.style_key = str(saved.get("style", "عراقي"))
             sess.convo_timeout = float(saved.get("convo_timeout", CONVO_TIMEOUT))
             sess.admin_only_leave = bool(saved.get("admin_only_leave", ADMIN_ONLY_LEAVE))
@@ -907,6 +939,7 @@ class VoiceSession:
                     style_key=self.style_key,
                     use_search=self.use_search,
                     wake_mode=self.wake_mode,
+                    wake_word=self.wake_word,
                 )
                 async with CLIENTS[version].aio.live.connect(model=model, config=live_cfg) as session:
                     self.connected_ok = True
@@ -915,8 +948,8 @@ class VoiceSession:
                         self.greeted = True
                         self.allow_greeting_audio = True
                         greeting = (
-                            f"رحب بالروم بجملة قصيرة جداً بلهجة عراقية وكول انك {WAKE_WORD} وأي واحد يحتاج شي بس يناديك."
-                            if WAKE_WORD
+                            f"رحب بالروم بجملة قصيرة جداً بلهجة عراقية وكول انك {self.wake_word} وأي واحد يحتاج شي بس يناديك."
+                            if self.wake_word
                             else "رحب بالمستخدم بجملة قصيرة بلهجة عراقية وكله انك جاهز."
                         )
                         await session.send_realtime_input(text=greeting)
@@ -1071,7 +1104,7 @@ class VoiceSession:
         caller_uid, caller_name = self._pick_caller()
 
         if name == "leave_voice_channel":
-            if not WAKE_WORD or self.convo_open or _matches_wake(self.recent_input_text):
+            if not self.wake_word or self.convo_open or _matches_wake(self.recent_input_text, self.wake_word):
                 if self.request_leave(f"tool:{fc.id}", caller_uid):
                     return {"status": "leaving", "instruction": "ودّع المستخدم بجملة عراقية قصيرة جداً."}
                 return {"status": "denied", "instruction": "اعتذر بلطف وگول إن بس المشرف أو اللي دخّلك يگدر يطلعك من الروم."}
@@ -1174,7 +1207,7 @@ class VoiceSession:
                     print("[سمعتك]", txt)
                     self.recent_input_text = (self.recent_input_text + " " + txt)[-200:]
                     wake_on = self._wake_active()
-                    woke = wake_on and _matches_wake(self.recent_input_text)
+                    woke = wake_on and _matches_wake(self.recent_input_text, self.wake_word)
                     if woke:
                         self.open_convo("wake_word")
                     if (self.convo_open or woke or not wake_on) and _matches_stop(self.recent_input_text):
