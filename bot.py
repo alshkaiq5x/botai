@@ -670,12 +670,19 @@ class PlaybackSource(discord.AudioSource):
             proc_alive = self.yt_proc is not None and self.yt_proc.poll() is None
             return proc_alive or bool(self.music_buf)
 
-    def start_music(self, stream_url: str, title: str = ""):
+    def start_music(self, stream_url: str, title: str = "", http_headers: dict | None = None):
         import subprocess
         self.stop_music()
-        ffmpeg_cmd = ["ffmpeg"]
+        ffmpeg_cmd = ["ffmpeg", "-nostdin"]
         if ".m3u8" not in stream_url:
             ffmpeg_cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+        if http_headers:
+            ua = http_headers.get("User-Agent")
+            if ua:
+                ffmpeg_cmd += ["-user_agent", str(ua)]
+            hdr_lines = "".join(f"{k}: {v}\r\n" for k, v in http_headers.items() if k.lower() != "user-agent")
+            if hdr_lines:
+                ffmpeg_cmd += ["-headers", hdr_lines]
         ffmpeg_cmd += [
             "-i", stream_url,
             "-vn",
@@ -683,10 +690,10 @@ class PlaybackSource(discord.AudioSource):
             "-acodec", "pcm_s16le",
             "-ar", "48000",
             "-ac", "2",
-            "-loglevel", "error",
+            "-loglevel", "warning",
             "pipe:1",
         ]
-        proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         with self.lock:
             self._music_gen += 1
             gen = self._music_gen
@@ -696,6 +703,7 @@ class PlaybackSource(discord.AudioSource):
             self.empty_reads = 0
 
         def _pump():
+            total_bytes = 0
             try:
                 while True:
                     # منع تضخم البافر في الذاكرة (حد أقصى ~2 ثانية)
@@ -710,13 +718,21 @@ class PlaybackSource(discord.AudioSource):
                     data = proc.stdout.read(FRAME_BYTES * 4)
                     if not data:
                         break
+                    total_bytes += len(data)
                     with self.lock:
                         if gen != self._music_gen or self.yt_proc is not proc:
                             return
                         self.music_buf.extend(data)
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[موسيقى] خطأ قراءة ffmpeg: {e!r}")
             finally:
+                if total_bytes == 0 and proc.stderr:
+                    try:
+                        err_txt = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                        if err_txt:
+                            print(f"[ffmpeg-err] {err_txt[:300]}")
+                    except Exception:
+                        pass
                 with self.lock:
                     if gen == self._music_gen and self.yt_proc is proc:
                         self.yt_proc = None
@@ -810,19 +826,23 @@ def _oembed_youtube_title(url: str) -> str | None:
         return None
 
 
-def _pick_stream_url(info: dict | None) -> tuple[str | None, str | None]:
+def _pick_stream_url(info: dict | None) -> tuple[str | None, str | None, dict]:
     if not info:
-        return None, None
+        return None, None, {}
     if "entries" in info and info["entries"]:
         info = info["entries"][0]
     if not info:
-        return None, None
+        return None, None, {}
     stream_url = info.get("url")
+    headers = dict(info.get("http_headers") or {})
     if not stream_url and info.get("formats"):
         audio_fmts = [f for f in info["formats"] if f.get("acodec") != "none" and f.get("url")]
         if audio_fmts:
-            stream_url = audio_fmts[-1]["url"]
-    return stream_url, info.get("title")
+            best = audio_fmts[-1]
+            stream_url = best["url"]
+            if best.get("http_headers"):
+                headers = dict(best["http_headers"])
+    return stream_url, info.get("title"), headers
 
 
 def _clean_music_query(text: str) -> str:
@@ -908,7 +928,7 @@ def _get_yt_cookiefile() -> str | None:
     return None
 
 
-def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | None]:
+def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, dict, str | None]:
     """استخراج رابط الصوت بدقة: يدعم SoundCloud بدون كوكيز، وروابط يوتيوب (مع كوكيز اختيارية أو pytubefix)."""
     is_url = query.startswith(("http://", "https://"))
     is_yt_url = is_url and _is_youtube_url(query)
@@ -921,7 +941,7 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | No
         yt_dlp = None
 
     base_opts = {
-        "format": "bestaudio/best",
+        "format": "bestaudio[protocol^=http][ext=m4a]/bestaudio[protocol^=http]/bestaudio/best",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
@@ -938,17 +958,17 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | No
     # 1) إذا كان رابطاً من غير يوتيوب (مثل SoundCloud أو رابط صوتي مباشر): شغّله مباشرة
     if is_url and not is_yt_url:
         if yt_dlp is None:
-            return None, None, "مكتبة yt-dlp غير مثبتة"
+            return None, None, {}, "مكتبة yt-dlp غير مثبتة"
         try:
             with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
                 info = ydl.extract_info(query, download=False)
-                stream_url, title = _pick_stream_url(info)
+                stream_url, title, hdrs = _pick_stream_url(info)
                 if stream_url:
                     print(f"[موسيقى] تم الجلب من الرابط المباشر: {title}")
-                    return stream_url, title or query, None
+                    return stream_url, title or query, hdrs, None
         except Exception as e:
-            return None, None, f"تعذّر تشغيل الرابط: {e}"
-        return None, None, "تعذّر استخراج الصوت من هذا الرابط"
+            return None, None, {}, f"تعذّر تشغيل الرابط: {e}"
+        return None, None, {}, "تعذّر استخراج الصوت من هذا الرابط"
 
     # 2) للبحث بالاسم بدون كوكيز: نبدأ بـ SoundCloud أولاً (سريع وبلا حظر على Railway)
     if not is_url and not cookiefile and yt_dlp is not None:
@@ -956,10 +976,10 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | No
         try:
             with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
                 info = ydl.extract_info(f"scsearch1:{cleaned}", download=False)
-                stream_url, title = _pick_stream_url(info)
+                stream_url, title, hdrs = _pick_stream_url(info)
                 if stream_url:
                     print(f"[موسيقى] تم الجلب عبر SoundCloud ({cleaned}): {title}")
-                    return stream_url, title or cleaned, None
+                    return stream_url, title or cleaned, hdrs, None
         except Exception as e:
             print(f"[موسيقى] SoundCloud لم يجد نتيجة لـ ({cleaned}): {str(e)[:80]}")
 
@@ -972,10 +992,10 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | No
         try:
             with yt_dlp.YoutubeDL(yt_opts) as ydl:
                 info = ydl.extract_info(yt_target, download=False)
-                stream_url, title = _pick_stream_url(info)
+                stream_url, title, hdrs = _pick_stream_url(info)
                 if stream_url:
                     print(f"[موسيقى] تم الجلب عبر yt-dlp: {title}")
-                    return stream_url, title or query, None
+                    return stream_url, title or query, hdrs, None
         except Exception as e:
             last_err = str(e)
             print(f"[موسيقى] yt-dlp يوتيوب فشل: {last_err[:120]}")
@@ -984,7 +1004,7 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | No
     stream_url, title, err = _extract_via_pytubefix(query)
     if stream_url:
         print(f"[موسيقى] تم الجلب عبر pytubefix: {title}")
-        return stream_url, title or query, None
+        return stream_url, title or query, {}, None
     if err:
         last_err = err
         print(f"[موسيقى] pytubefix فشل: {err[:120]}")
@@ -1008,14 +1028,14 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | No
                             best_score = sc
                             best_entry = ent
                     if best_entry and best_score >= 0.55:
-                        s_url, s_title = _pick_stream_url(best_entry)
+                        s_url, s_title, s_hdrs = _pick_stream_url(best_entry)
                         if s_url:
                             print(f"[موسيقى] تطابق SoundCloud ({best_score:.0%}): {s_title}")
-                            return s_url, s_title or yt_title, None
+                            return s_url, s_title or yt_title, s_hdrs, None
             except Exception as e:
                 last_err = str(e)
 
-    return None, None, (
+    return None, None, {}, (
         "يوتيوب حظر هذا السيرفر (حماية البوتات) وما لگيت نفس الأغنية على SoundCloud — "
         "جرّب تكتب اسم أغنية معروفة أو رابط SoundCloud (أو أضف YOUTUBE_COOKIES بإعدادات Railway لفتح كل روابط يوتيوب)."
     )
@@ -1349,7 +1369,7 @@ class VoiceSession:
         return True
 
     async def play_youtube_query(self, query: str) -> tuple[bool, str]:
-        stream_url, title, err = await asyncio.to_thread(_extract_youtube_audio, query)
+        stream_url, title, hdrs, err = await asyncio.to_thread(_extract_youtube_audio, query)
         if err or not stream_url:
             print(f"[يوتيوب] خطأ: {err}")
             return False, err or "فشل البحث في يوتيوب"
@@ -1360,7 +1380,7 @@ class VoiceSession:
             self.turn_woke = False
             self.pending_audio.clear()
             self.allow_music_reply = True
-            self.player.start_music(stream_url, title or query)
+            self.player.start_music(stream_url, title or query, http_headers=hdrs)
             if not self.vc.is_playing() and self._ensure_dave_ready():
                 self.vc.play(self.player)
             print(f"[يوتيوب] جاري تشغيل: {title}")
