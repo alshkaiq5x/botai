@@ -3,4 +3,5 @@ discord-ext-voice-recv>=0.5.2a179
 davey>=0.2.0
 google-genai>=1.0.0
 numpy
+yt-dlp
 voice-recv-dave @ git+https://github.com/omarthailand2231/voice-recv-dave

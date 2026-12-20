@@ -273,7 +273,7 @@ def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, w
         "6) remember_user و get_memories: لحفظ وتذكر معلومات الأشخاص بالسيرفر (اسمهم، لعبتهم المفضلة، لقبهم). "
         "7) set_timer: اذا طلبوا منك تضبط مؤقت او منبه بعد مدة معينة (ثواني او دقايق). "
         "8) update_game_score: لإدارة الألعاب والمسابقات الثقافية وحساب نقاط اللاعبين بالروم. "
-        "9) change_bot_settings: لتغيير أي إعداد بكامل البوت وحفظه دائماً (تغيير الصوت لبنت أو رجالي، اللهجة/الأسلوب، مدة السكوت، نغمات التنبيه، وضع النداء، أو حماية المغادرة). "
+        "9) play_youtube: لتشغيل أغنية أو فيديو من يوتيوب مباشرة بالروم الصوتي.)",
         "وعندك أيضاً بحث جوجل المباشر للأخبار والطقس والمباريات والمعلومات الحديثة."
     )
     if wake_word and wake_mode:
@@ -492,10 +492,21 @@ BOT_TOOLS = types.Tool(
                     "beeps_enabled": types.Schema(type=types.Type.BOOLEAN, description="تفعيل أو إيقاف نغمة التنبيه"),
                     "wake_mode": types.Schema(type=types.Type.BOOLEAN, description="true لنظام النداء (علشكا فقط)، false للرد على كل الكلام"),
                     "admin_only_leave": types.Schema(type=types.Type.BOOLEAN, description="تفعيل أو إيقاف حماية المغادرة للمشرفين فقط"),
+                    "only_owner": types.Schema(type=types.Type.BOOLEAN, description="true للرد على صاحب البوت فقط، false للرد على جميع الناس"),
+                    "use_play_youtube": types.Schema(type=types.Type.BOOLEAN, description="تفعيل أو إيقاف تشغيل الأغاني من يوتيوب"),
                 },
             ),
         ),
-    ]
+        types.FunctionDeclaration(
+            name="play_youtube",
+            description="بحث وتشغيل أغنية أو فيديو من يوتيوب بالروم الصوتي بدون الحاجة للتسجيل أو الكوكيز. يمكنك أن تطلب: \\\"شكلة أغنية [اسم الأغنية]\\\" أو \\\"شكلة أغنية [اسم الفنان]\\\" أو \\\"شكلة فيديو [العنوان]\\\".",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={"query": types.Schema(type=types.Type.STRING, description="اسم الأغنية، الفنان، أو عنوان الفيديو للبحث")},
+                required=["query"],
+            ),
+        ),
+    ],
 )
 
 
@@ -572,6 +583,66 @@ class PlaybackSource(discord.AudioSource):
         return False
 
 
+class YouTubePlaybackSource(discord.AudioSource):
+    """تشغيل صوت من يوتيوب مباشرة."""
+
+    def __init__(self, query: str):
+        self.buf = bytearray()
+        self.lock = threading.Lock()
+        self.finished = False
+        self.query = query
+        self.process = None
+        self._load_audio()
+
+    def _load_audio(self):
+        """تحميل صوت يوتيوب باستخدام yt-dlp."""
+        import subprocess
+        try:
+            # الحصول على أفضل URL صوتي
+            cmd = [
+                "yt-dlp", "-g", "-f", "bestaudio[height<=720]",
+                "--no-warnings", f"ytsearch:{self.query}"
+            ]
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            if result.returncode != 0 or not result.stdout.strip():
+                self.finished = True
+                return
+            url = result.stdout.strip().split('\n')[0]
+            # تحميل وتحويل الصوت إلى 48kHz stereo
+            ffmpeg_cmd = [
+                "ffmpeg", "-ss", "0", "-i", url,
+                "-t", "180",  # حد أقصى 3 دقائق
+                "-f", "s16le", "-acodec", "pcm_s16le",
+                "-ar", "48000", "-ac", "2",
+                "-"
+            ]
+            self.process = subprocess.Popen(
+                ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+            )
+        except Exception as e:
+            self.finished = True
+
+    def push(self, pcm24k: bytes):
+        pass
+
+    def read(self) -> bytes:
+        with self.lock:
+            if self.finished or self.process is None:
+                return b""
+            try:
+                data = self.process.stdout.read(3840)
+                if not data:
+                    self.finished = True
+                    return b""
+                return data
+            except Exception:
+                self.finished = True
+                return b""
+
+    def is_opus(self) -> bool:
+        return False
+
+
 class GeminiSink(voice_recv.AudioSink):
     """يستقبل صوت الدسكورد (48kHz ستيريو) ويحوله 16kHz مونو ويحطه بالطابور."""
 
@@ -620,17 +691,19 @@ class VoiceSession:
         self.player = PlaybackSource()
         self.model_idx = 0
         self.connected_ok = False
-        self.use_search = True
-        self.greeted = False
         cfg = load_bot_settings()
+        self.use_search = cfg.get("use_search", True)
+        self.use_play_youtube = cfg.get("use_play_youtube", True)
         self.voice_name: str = str(cfg.get("voice", VOICE))
         self.style_key: str = str(cfg.get("style", "عراقي"))
         self.convo_timeout: float = float(cfg.get("convo_timeout", CONVO_TIMEOUT))
         self.admin_only_leave: bool = bool(cfg.get("admin_only_leave", ADMIN_ONLY_LEAVE))
         self.beeps_enabled: bool = bool(cfg.get("beeps_enabled", True))
         self.only_owner: bool = bool(cfg.get("only_owner", False))
-        self.wake_mode: bool = bool(cfg.get("wake_mode", bool(WAKE_WORD)))
         self.wake_word: str = str(cfg.get("wake_word", WAKE_WORD))
+        self.wake_mode: bool = bool(cfg.get("wake_mode", bool(WAKE_WORD)))
+        self.use_search = cfg.get("use_search", True)
+        self.use_play_youtube = cfg.get("use_play_youtube", True)
         self.scores: dict[str, int] = {}
         self.active_timers: list[asyncio.Task] = []
         self.convo_open: bool = False
@@ -748,6 +821,12 @@ class VoiceSession:
             else:
                 denied.append("only_owner")
 
+        if args.get("use_play_youtube") is not None:
+            if bypass_auth or caller_uid == self.owner_id:
+                updates["use_play_youtube"] = bool(args["use_play_youtube"])
+            else:
+                denied.append("use_play_youtube")
+
         saved = save_bot_settings(updates) if updates else load_bot_settings()
         # تطبيق التغييرات على كل جلسات البوت النشطة فوراً
         for sess in list(bot.session_objs.values()):
@@ -759,6 +838,8 @@ class VoiceSession:
             sess.beeps_enabled = bool(saved.get("beeps_enabled", True))
             sess.only_owner = bool(saved.get("only_owner", False))
             sess.wake_mode = bool(saved.get("wake_mode", bool(WAKE_WORD)))
+            sess.use_search = saved.get("use_search", True)
+            sess.use_play_youtube = saved.get("use_play_youtube", True)
             if need_reconnect:
                 sess.reconnect_requested = True
         if updates:
@@ -955,6 +1036,7 @@ class VoiceSession:
                     voice_name=self.voice_name,
                     style_key=self.style_key,
                     use_search=self.use_search,
+                    use_play_youtube=True,
                     wake_mode=self.wake_mode,
                     wake_word=self.wake_word,
                 )
@@ -1203,6 +1285,18 @@ class VoiceSession:
                 elif any(k in txt for k in ("رد على الكل", "الكل يحجون", "اسمع الكل")):
                     args["only_owner"] = False
             return self.apply_settings_update(args, caller_uid=caller_uid)
+
+        if name == "play_youtube":
+            query = str(args.get("query", "")).strip()
+            if not query:
+                return {"status": "error", "reason": "الرابط أو اسم الأغنية فارغ"}
+            # تشغيل الأغنية مباشرة
+            yt_source = YouTubePlaybackSource(query)
+            if yt_source.finished:
+                return {"status": "error", "reason": "فشل البحث أو تحميل الأغنية"}
+            self.player.clear()
+            self.vc.play(yt_source)
+            return {"status": "playing", "query": query}
 
         return {"status": "unknown_tool"}
 
