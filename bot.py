@@ -648,6 +648,7 @@ class PlaybackSource(discord.AudioSource):
         self.lock = threading.Lock()
         self.empty_reads = 0
         self.yt_proc = None
+        self.yt_dl_proc = None
         self.yt_title: str = ""
         self.music_volume: float = 0.55
         self._music_gen: int = 0
@@ -672,31 +673,72 @@ class PlaybackSource(discord.AudioSource):
 
     def start_music(self, stream_url: str, title: str = "", http_headers: dict | None = None):
         import subprocess
+        import sys
         self.stop_music()
-        ffmpeg_cmd = ["ffmpeg", "-nostdin"]
-        if ".m3u8" not in stream_url:
-            ffmpeg_cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
-        if http_headers:
-            ua = http_headers.get("User-Agent")
-            if ua:
-                ffmpeg_cmd += ["-user_agent", str(ua)]
-            hdr_lines = "".join(f"{k}: {v}\r\n" for k, v in http_headers.items() if k.lower() != "user-agent")
-            if hdr_lines:
-                ffmpeg_cmd += ["-headers", hdr_lines]
-        ffmpeg_cmd += [
-            "-i", stream_url,
-            "-vn",
-            "-f", "s16le",
-            "-acodec", "pcm_s16le",
-            "-ar", "48000",
-            "-ac", "2",
-            "-loglevel", "warning",
-            "pipe:1",
-        ]
-        proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        hdrs = dict(http_headers or {})
+        pipe_url = hdrs.pop("_pipe_url", None)
+        dl_proc = None
+
+        if pipe_url:
+            # بث مباشر عبر أنبوب yt-dlp -> ffmpeg لتفادي خطأ 403 Forbidden نهائياً
+            yt_cmd = [
+                sys.executable, "-m", "yt_dlp",
+                "--no-playlist",
+                "-q", "--no-warnings",
+                "-f", "bestaudio/best",
+                "--js-runtimes", "deno",
+                "--remote-components", "ejs:github",
+                "-o", "-",
+            ]
+            cookiefile = _get_yt_cookiefile()
+            if cookiefile:
+                yt_cmd += ["--cookies", cookiefile]
+            proxy = os.getenv("YT_PROXY", "").strip()
+            if proxy:
+                yt_cmd += ["--proxy", proxy]
+            yt_cmd.append(pipe_url)
+            dl_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            ffmpeg_cmd = [
+                "ffmpeg", "-nostdin",
+                "-i", "pipe:0",
+                "-vn",
+                "-f", "s16le",
+                "-acodec", "pcm_s16le",
+                "-ar", "48000",
+                "-ac", "2",
+                "-loglevel", "warning",
+                "pipe:1",
+            ]
+            proc = subprocess.Popen(ffmpeg_cmd, stdin=dl_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if dl_proc.stdout:
+                dl_proc.stdout.close()
+        else:
+            ffmpeg_cmd = ["ffmpeg", "-nostdin"]
+            if ".m3u8" not in stream_url:
+                ffmpeg_cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+            if hdrs:
+                ua = hdrs.get("User-Agent")
+                if ua:
+                    ffmpeg_cmd += ["-user_agent", str(ua)]
+                hdr_lines = "".join(f"{k}: {v}\r\n" for k, v in hdrs.items() if k.lower() != "user-agent")
+                if hdr_lines:
+                    ffmpeg_cmd += ["-headers", hdr_lines]
+            ffmpeg_cmd += [
+                "-i", stream_url,
+                "-vn",
+                "-f", "s16le",
+                "-acodec", "pcm_s16le",
+                "-ar", "48000",
+                "-ac", "2",
+                "-loglevel", "warning",
+                "pipe:1",
+            ]
+            proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
         with self.lock:
             self._music_gen += 1
             gen = self._music_gen
+            self.yt_dl_proc = dl_proc
             self.yt_proc = proc
             self.yt_title = title
             self.music_buf.clear()
@@ -736,6 +778,7 @@ class PlaybackSource(discord.AudioSource):
                 with self.lock:
                     if gen == self._music_gen and self.yt_proc is proc:
                         self.yt_proc = None
+                        self.yt_dl_proc = None
                         self.yt_title = ""
 
         threading.Thread(target=_pump, daemon=True).start()
@@ -744,20 +787,23 @@ class PlaybackSource(discord.AudioSource):
         with self.lock:
             self._music_gen += 1
             proc = self.yt_proc
+            dl_proc = self.yt_dl_proc
             self.yt_proc = None
+            self.yt_dl_proc = None
             self.yt_title = ""
             self.music_buf.clear()
-        if proc is not None:
-            try:
-                proc.terminate()
-                proc.kill()
-            except Exception:
-                pass
-            try:
-                if proc.stdout:
-                    proc.stdout.close()
-            except Exception:
-                pass
+        for p in (proc, dl_proc):
+            if p is not None:
+                try:
+                    p.terminate()
+                    p.kill()
+                except Exception:
+                    pass
+                try:
+                    if p.stdout:
+                        p.stdout.close()
+                except Exception:
+                    pass
 
     def _read_music_frame(self) -> bytes | None:
         with self.lock:
@@ -835,13 +881,16 @@ def _pick_stream_url(info: dict | None) -> tuple[str | None, str | None, dict]:
         return None, None, {}
     stream_url = info.get("url")
     headers = dict(info.get("http_headers") or {})
+    webpage_url = info.get("webpage_url") or info.get("original_url")
+    if webpage_url:
+        headers["_pipe_url"] = webpage_url
     if not stream_url and info.get("formats"):
         audio_fmts = [f for f in info["formats"] if f.get("acodec") != "none" and f.get("url")]
         if audio_fmts:
             best = audio_fmts[-1]
             stream_url = best["url"]
             if best.get("http_headers"):
-                headers = dict(best["http_headers"])
+                headers.update(best["http_headers"])
     return stream_url, info.get("title"), headers
 
 
@@ -1110,6 +1159,7 @@ class VoiceSession:
         self.turn_woke: bool = False
         self.allow_greeting_audio: bool = False
         self.allow_music_reply: bool = False
+        self.is_fetching_music: bool = False
         self._last_ai_speaker_uid: int | None = None
         self._last_ai_speaker_at: float = 0.0
         self.pending_audio: list[bytes] = []
@@ -1369,7 +1419,11 @@ class VoiceSession:
         return True
 
     async def play_youtube_query(self, query: str) -> tuple[bool, str]:
-        stream_url, title, hdrs, err = await asyncio.to_thread(_extract_youtube_audio, query)
+        self.is_fetching_music = True
+        try:
+            stream_url, title, hdrs, err = await asyncio.to_thread(_extract_youtube_audio, query)
+        finally:
+            self.is_fetching_music = False
         if err or not stream_url:
             print(f"[يوتيوب] خطأ: {err}")
             return False, err or "فشل البحث في يوتيوب"
@@ -1603,7 +1657,7 @@ class VoiceSession:
                 raise _ConvoClosed()
             if not self._wake_active() or not self.convo_open:
                 continue
-            if self.vc.is_playing():
+            if self.vc.is_playing() or self.is_fetching_music:
                 self.touch_activity()
                 continue
             if time.monotonic() - self.last_activity >= self.convo_timeout:
