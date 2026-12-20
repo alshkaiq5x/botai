@@ -609,11 +609,10 @@ class PlaybackSource(discord.AudioSource):
     def start_music(self, stream_url: str, title: str = ""):
         import subprocess
         self.stop_music()
-        ffmpeg_cmd = [
-            "ffmpeg",
-            "-reconnect", "1",
-            "-reconnect_streamed", "1",
-            "-reconnect_delay_max", "5",
+        ffmpeg_cmd = ["ffmpeg"]
+        if ".m3u8" not in stream_url:
+            ffmpeg_cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+        ffmpeg_cmd += [
             "-i", stream_url,
             "-vn",
             "-f", "s16le",
@@ -700,43 +699,84 @@ class PlaybackSource(discord.AudioSource):
         return False
 
 
+def _oembed_youtube_title(url: str) -> str | None:
+    """جلب عنوان فيديو يوتيوب عبر oEmbed بدون كوكيز."""
+    import urllib.request
+    import urllib.parse
+    try:
+        api = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(url, safe="")
+        req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            return data.get("title")
+    except Exception:
+        return None
+
+
+def _pick_stream_url(info: dict | None) -> tuple[str | None, str | None]:
+    if not info:
+        return None, None
+    if "entries" in info and info["entries"]:
+        info = info["entries"][0]
+    if not info:
+        return None, None
+    stream_url = info.get("url")
+    if not stream_url and info.get("formats"):
+        audio_fmts = [f for f in info["formats"] if f.get("acodec") != "none" and f.get("url")]
+        if audio_fmts:
+            stream_url = audio_fmts[-1]["url"]
+    return stream_url, info.get("title")
+
+
 def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | None]:
-    """استخراج رابط الصوت المباشر من يوتيوب بدون كوكيز عبر yt-dlp."""
+    """استخراج رابط الصوت بدون كوكيز: يجرب يوتيوب أولاً ثم يحول تلقائياً إلى SoundCloud إذا حظر يوتيوب السيرفر."""
     try:
         import yt_dlp
     except ImportError:
         return None, None, "مكتبة yt-dlp غير مثبتة"
 
-    search_target = query if query.startswith(("http://", "https://")) else f"ytsearch1:{query}"
-    ydl_opts = {
+    is_url = query.startswith(("http://", "https://"))
+    base_opts = {
         "format": "bestaudio/best",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "default_search": "ytsearch1",
         "extract_flat": False,
-        "extractor_args": {"youtube": {"player_client": ["android", "ios", "web_embedded"]}},
     }
+
+    last_err = None
+
+    # 1) محاولة يوتيوب بعملاء لا يطلبون كوكيز (android_vr / tv_embedded)
+    yt_target = query if is_url else f"ytsearch1:{query}"
+    yt_opts = dict(base_opts)
+    yt_opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv_embedded", "ios"]}}
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(search_target, download=False)
-            if not info:
-                return None, None, "لم يتم العثور على نتائج"
-            if "entries" in info and info["entries"]:
-                info = info["entries"][0]
-            if not info:
-                return None, None, "لم يتم العثور على نتائج"
-            stream_url = info.get("url")
-            if not stream_url and info.get("formats"):
-                audio_fmts = [f for f in info["formats"] if f.get("acodec") != "none" and f.get("url")]
-                if audio_fmts:
-                    stream_url = audio_fmts[-1]["url"]
-            title = info.get("title") or query
-            if not stream_url:
-                return None, None, "تعذّر استخراج رابط الصوت"
-            return stream_url, title, None
+        with yt_dlp.YoutubeDL(yt_opts) as ydl:
+            info = ydl.extract_info(yt_target, download=False)
+            stream_url, title = _pick_stream_url(info)
+            if stream_url:
+                return stream_url, title or query, None
     except Exception as e:
-        return None, None, str(e)
+        last_err = str(e)
+        print(f"[يوتيوب] تعذّر البث المباشر من يوتيوب، جاري التحويل لـ SoundCloud بدون كوكيز: {last_err[:120]}")
+
+    # 2) بديل تلقائي بدون كوكيز وبلا حظر سيرفرات: SoundCloud
+    sc_query = query
+    if is_url:
+        yt_title = _oembed_youtube_title(query)
+        if yt_title:
+            sc_query = yt_title
+    sc_opts = dict(base_opts)
+    try:
+        with yt_dlp.YoutubeDL(sc_opts) as ydl:
+            info = ydl.extract_info(f"scsearch1:{sc_query}", download=False)
+            stream_url, title = _pick_stream_url(info)
+            if stream_url:
+                return stream_url, title or sc_query, None
+    except Exception as e:
+        last_err = str(e)
+
+    return None, None, last_err or "لم يتم العثور على الأغنية"
 
 
 class GeminiSink(voice_recv.AudioSink):
