@@ -345,7 +345,7 @@ def _matches_wake(text: str, target: str = "علشكا") -> bool:
 
     target_norm = _norm_ar(target)
     if target_norm == "اليكسا":
-        variants = {"اليكسا", "اليكسه", "الكسا", "الكسه", "alexa"}
+        variants = {"اليكسا", "اليكسه", "الكسا", "الكسه", "لكسا", "لكساء", "alexa"}
     else:
         variants = {"علشكا", "علشكه"}
 
@@ -649,6 +649,7 @@ class PlaybackSource(discord.AudioSource):
         self.empty_reads = 0
         self.yt_proc = None
         self.yt_dl_proc = None
+        self.yt_temp_file: str | None = None
         self.yt_title: str = ""
         self.music_volume: float = 0.55
         self._music_gen: int = 0
@@ -677,9 +678,24 @@ class PlaybackSource(discord.AudioSource):
         self.stop_music()
         hdrs = dict(http_headers or {})
         pipe_url = hdrs.pop("_pipe_url", None)
+        local_file = hdrs.pop("_local_file", None)
         dl_proc = None
 
-        if pipe_url:
+        if local_file:
+            # تشغيل من ملف محلي تم تحميله (بدون أي 403 أو تقطيع شبكة)
+            ffmpeg_cmd = [
+                "ffmpeg", "-nostdin",
+                "-i", local_file,
+                "-vn",
+                "-f", "s16le",
+                "-acodec", "pcm_s16le",
+                "-ar", "48000",
+                "-ac", "2",
+                "-loglevel", "warning",
+                "pipe:1",
+            ]
+            proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        elif pipe_url:
             # بث مباشر عبر أنبوب yt-dlp -> ffmpeg لتفادي خطأ 403 Forbidden نهائياً
             yt_cmd = [
                 sys.executable, "-m", "yt_dlp",
@@ -740,6 +756,7 @@ class PlaybackSource(discord.AudioSource):
             gen = self._music_gen
             self.yt_dl_proc = dl_proc
             self.yt_proc = proc
+            self.yt_temp_file = local_file
             self.yt_title = title
             self.music_buf.clear()
             self.empty_reads = 0
@@ -788,8 +805,10 @@ class PlaybackSource(discord.AudioSource):
             self._music_gen += 1
             proc = self.yt_proc
             dl_proc = self.yt_dl_proc
+            tmp_file = self.yt_temp_file
             self.yt_proc = None
             self.yt_dl_proc = None
+            self.yt_temp_file = None
             self.yt_title = ""
             self.music_buf.clear()
         for p in (proc, dl_proc):
@@ -804,6 +823,12 @@ class PlaybackSource(discord.AudioSource):
                         p.stdout.close()
                 except Exception:
                     pass
+        if tmp_file:
+            try:
+                if os.path.exists(tmp_file):
+                    os.remove(tmp_file)
+            except Exception:
+                pass
 
     def _read_music_frame(self) -> bytes | None:
         with self.lock:
@@ -918,35 +943,39 @@ def _is_youtube_url(url: str) -> bool:
     return any(d in u for d in ("youtube.com/", "youtu.be/", "music.youtube.com/"))
 
 
-def _extract_via_pytubefix(query: str) -> tuple[str | None, str | None, str | None]:
-    """استخراج صوت يوتيوب عبر pytubefix مع توليد PO Token تلقائياً بدون كوكيز."""
+def _extract_via_pytubefix(query: str) -> tuple[str | None, str | None, dict, str | None]:
+    """استخراج وتحميل صوت يوتيوب عبر pytubefix إلى ملف مؤقت لتفادي 403 في ffmpeg نهائياً."""
     try:
         from pytubefix import YouTube, Search
     except ImportError:
-        return None, None, "pytubefix غير مثبتة"
+        return None, None, {}, "pytubefix غير مثبتة"
 
     try:
         is_url = query.startswith(("http://", "https://"))
         if is_url and not _is_youtube_url(query):
-            return None, None, None
+            return None, None, {}, None
         url = query
         if not is_url:
             sr = Search(query)
             if not sr.videos:
-                return None, None, "لم يتم العثور على نتائج في يوتيوب"
+                return None, None, {}, "لم يتم العثور على نتائج في يوتيوب"
             url = sr.videos[0].watch_url
         last = "فشل استخراج الصوت من يوتيوب"
+        out_dir = "/tmp" if os.path.isdir("/tmp") else "."
         for client in ("WEB", "ANDROID_VR", "MWEB", "TV"):
             try:
                 yt = YouTube(url, client)
                 stream = yt.streams.get_audio_only()
-                if stream and stream.url:
-                    return stream.url, (yt.title or query), None
+                if stream:
+                    fname = f"bot_yt_{int(time.time() * 1000)}.audio"
+                    fpath = stream.download(output_path=out_dir, filename=fname)
+                    if fpath and os.path.exists(fpath) and os.path.getsize(fpath) > 1000:
+                        return fpath, (yt.title or query), {"_local_file": fpath}, None
             except Exception as e:
                 last = str(e)
-        return None, None, last
+        return None, None, {}, last
     except Exception as e:
-        return None, None, str(e)
+        return None, None, {}, str(e)
 
 
 _COOKIE_FILE_CACHE: str | None = None
@@ -977,8 +1006,34 @@ def _get_yt_cookiefile() -> str | None:
     return None
 
 
+def _ytdlp_download_local(ydl_opts: dict, target: str) -> tuple[str | None, str | None]:
+    """تحميل الصوت عبر yt-dlp لملف مؤقت محلي (يتفادى 403 ومشاكل pipe:0 مع m4a نهائياً)."""
+    import yt_dlp
+    out_dir = "/tmp" if os.path.isdir("/tmp") else "."
+    prefix = f"bot_dlp_{int(time.time() * 1000)}"
+    opts = dict(ydl_opts)
+    opts["outtmpl"] = os.path.join(out_dir, prefix + ".%(ext)s")
+    opts["noplaylist"] = True
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(target, download=True)
+        if not info:
+            return None, None
+        if "entries" in info and info["entries"]:
+            info = info["entries"][0]
+        if not info:
+            return None, None
+        title = info.get("title")
+        fpath = ydl.prepare_filename(info)
+        if not os.path.exists(fpath):
+            matches = glob.glob(os.path.join(out_dir, prefix + ".*"))
+            fpath = matches[0] if matches else ""
+        if fpath and os.path.exists(fpath) and os.path.getsize(fpath) > 1000:
+            return fpath, title
+    return None, None
+
+
 def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, dict, str | None]:
-    """استخراج رابط الصوت بدقة: يدعم SoundCloud بدون كوكيز، وروابط يوتيوب (مع كوكيز اختيارية أو pytubefix)."""
+    """استخراج وتحميل الصوت لملف محلي مؤقت: بدون 403 وبدون مشاكل pipe:0."""
     is_url = query.startswith(("http://", "https://"))
     is_yt_url = is_url and _is_youtube_url(query)
     cookiefile = _get_yt_cookiefile()
@@ -990,7 +1045,7 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, dict, st
         yt_dlp = None
 
     base_opts = {
-        "format": "bestaudio[protocol^=http][ext=m4a]/bestaudio[protocol^=http]/bestaudio/best",
+        "format": "bestaudio/best",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
@@ -1004,61 +1059,66 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, dict, st
     if proxy:
         base_opts["proxy"] = proxy
 
-    # 1) إذا كان رابطاً من غير يوتيوب (مثل SoundCloud أو رابط صوتي مباشر): شغّله مباشرة
+    # 1) إذا كان رابطاً من غير يوتيوب (مثل SoundCloud أو رابط صوتي مباشر)
     if is_url and not is_yt_url:
         if yt_dlp is None:
             return None, None, {}, "مكتبة yt-dlp غير مثبتة"
         try:
-            with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
-                info = ydl.extract_info(query, download=False)
-                stream_url, title, hdrs = _pick_stream_url(info)
-                if stream_url:
-                    print(f"[موسيقى] تم الجلب من الرابط المباشر: {title}")
-                    return stream_url, title or query, hdrs, None
+            fpath, title = _ytdlp_download_local(base_opts, query)
+            if fpath:
+                print(f"[موسيقى] تم التحميل من الرابط المباشر: {title}")
+                return fpath, title or query, {"_local_file": fpath}, None
         except Exception as e:
             return None, None, {}, f"تعذّر تشغيل الرابط: {e}"
         return None, None, {}, "تعذّر استخراج الصوت من هذا الرابط"
 
-    # 2) للبحث بالاسم بدون كوكيز: نبدأ بـ SoundCloud أولاً (سريع وبلا حظر على Railway)
+    # 2) للبحث بالاسم بدون كوكيز: نبدأ بـ SoundCloud أولاً
     if not is_url and not cookiefile and yt_dlp is not None:
         cleaned = _clean_music_query(query)
         try:
-            with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
-                info = ydl.extract_info(f"scsearch1:{cleaned}", download=False)
-                stream_url, title, hdrs = _pick_stream_url(info)
-                if stream_url:
-                    print(f"[موسيقى] تم الجلب عبر SoundCloud ({cleaned}): {title}")
-                    return stream_url, title or cleaned, hdrs, None
+            fpath, title = _ytdlp_download_local(base_opts, f"scsearch1:{cleaned}")
+            if fpath:
+                print(f"[موسيقى] تم التحميل عبر SoundCloud ({cleaned}): {title}")
+                return fpath, title or cleaned, {"_local_file": fpath}, None
         except Exception as e:
             print(f"[موسيقى] SoundCloud لم يجد نتيجة لـ ({cleaned}): {str(e)[:80]}")
 
-    # 3) محاولة يوتيوب عبر yt-dlp (ممتاز مع cookiefile أو بروكسي)
+    # 3) محاولة يوتيوب عبر yt-dlp (تحميل مباشر لملف محلي — بدون 403 وبدون مشاكل pipe:0)
     if yt_dlp is not None:
         yt_target = query if is_yt_url else f"ytsearch1:{query}"
         yt_opts = dict(base_opts)
         if not cookiefile:
             yt_opts["extractor_args"] = {"youtube": {"player_client": ["mweb", "android_vr", "tv_embedded"]}}
         try:
-            with yt_dlp.YoutubeDL(yt_opts) as ydl:
-                info = ydl.extract_info(yt_target, download=False)
-                stream_url, title, hdrs = _pick_stream_url(info)
-                if stream_url:
-                    print(f"[موسيقى] تم الجلب عبر yt-dlp: {title}")
-                    return stream_url, title or query, hdrs, None
+            fpath, title = _ytdlp_download_local(yt_opts, yt_target)
+            if fpath:
+                print(f"[موسيقى] تم التحميل عبر yt-dlp: {title}")
+                return fpath, title or query, {"_local_file": fpath}, None
         except Exception as e:
             last_err = str(e)
             print(f"[موسيقى] yt-dlp يوتيوب فشل: {last_err[:120]}")
 
-    # 4) محاولة يوتيوب عبر pytubefix (PO Token)
-    stream_url, title, err = _extract_via_pytubefix(query)
+    # 4) محاولة يوتيوب عبر pytubefix (تحميل مباشر لملف مؤقت بدون 403)
+    stream_url, title, pt_hdrs, err = _extract_via_pytubefix(query)
     if stream_url:
-        print(f"[موسيقى] تم الجلب عبر pytubefix: {title}")
-        return stream_url, title or query, {}, None
+        print(f"[موسيقى] تم الجلب والتحميل عبر pytubefix: {title}")
+        return stream_url, title or query, pt_hdrs, None
     if err:
         last_err = err
         print(f"[موسيقى] pytubefix فشل: {err[:120]}")
 
-    # 5) إذا كان رابط يوتيوب وانحظر على السيرفر: نبحث عن نفس العنوان بالضبط في SoundCloud فقط
+    # 5) بديل SoundCloud للبحث بالاسم في حال فشل يوتيوب
+    if not is_url and yt_dlp is not None:
+        cleaned = _clean_music_query(query)
+        try:
+            fpath, title = _ytdlp_download_local(base_opts, f"scsearch1:{cleaned}")
+            if fpath:
+                print(f"[موسيقى] تم التحميل عبر SoundCloud ({cleaned}): {title}")
+                return fpath, title or cleaned, {"_local_file": fpath}, None
+        except Exception as e:
+            last_err = str(e)
+
+    # 6) إذا كان رابط يوتيوب وانحظر على السيرفر: نبحث عن نفس العنوان بالضبط في SoundCloud فقط
     if is_yt_url and yt_dlp is not None:
         yt_title = _oembed_youtube_title(query)
         if yt_title:
@@ -1077,10 +1137,12 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, dict, st
                             best_score = sc
                             best_entry = ent
                     if best_entry and best_score >= 0.55:
-                        s_url, s_title, s_hdrs = _pick_stream_url(best_entry)
-                        if s_url:
-                            print(f"[موسيقى] تطابق SoundCloud ({best_score:.0%}): {s_title}")
-                            return s_url, s_title or yt_title, s_hdrs, None
+                        w_url = best_entry.get("webpage_url") or best_entry.get("url")
+                        if w_url:
+                            fpath, s_title = _ytdlp_download_local(base_opts, w_url)
+                            if fpath:
+                                print(f"[موسيقى] تطابق SoundCloud ({best_score:.0%}): {s_title}")
+                                return fpath, s_title or yt_title, {"_local_file": fpath}, None
             except Exception as e:
                 last_err = str(e)
 
