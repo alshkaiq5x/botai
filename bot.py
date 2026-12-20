@@ -926,7 +926,7 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | No
         "quiet": True,
         "no_warnings": True,
         "extract_flat": False,
-        "js_runtimes": {"node": {}},
+        "js_runtimes": {"deno": {}, "node": {}},
         "remote_components": ["ejs:github"],
     }
     if cookiefile:
