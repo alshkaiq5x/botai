@@ -152,6 +152,10 @@ def save_bot_settings(updates: dict) -> dict:
     return cfg
 
 
+FEMALE_VOICES = {"Kore", "Aoede", "Zephyr", "Leda"}
+MALE_VOICES = {"Charon", "Puck", "Fenrir", "Orus"}
+
+
 def resolve_voice_name(raw: str | None) -> tuple[str | None, str | None]:
     if not raw:
         return None, None
@@ -159,8 +163,8 @@ def resolve_voice_name(raw: str | None) -> tuple[str | None, str | None]:
     # اختيار الصوت بناءً على الوصف
     v_name = None
     new_name = None
-    
-    if any(k in s for k in ("بنت", "بنات", "نسائ", "انثي", "انث", "مراه", "امراه", "female", "girl", "woman")):
+
+    if any(k in s for k in ("بنت", "بنيه", "بنات", "نسائ", "انثي", "انث", "مراه", "امراه", "اليكسا", "الكسا", "female", "girl", "woman", "alexa")):
         new_name = "اليكسا"
         if any(k in s for k in ("ناعم", "هادي", "هادئ", "soft")):
             v_name = "Aoede"
@@ -168,7 +172,7 @@ def resolve_voice_name(raw: str | None) -> tuple[str | None, str | None]:
             v_name = "Zephyr"
         else:
             v_name = "Kore"
-    elif any(k in s for k in ("رجال", "رجل", "ولد", "شاب", "ذكر", "male", "boy", "man")):
+    elif any(k in s for k in ("رجال", "رجل", "ولد", "شاب", "شباب", "ذكر", "علشكا", "علشكه", "male", "boy", "man")):
         new_name = "علشكا"
         if any(k in s for k in ("عميق", "خشن", "فخم", "deep")):
             v_name = "Fenrir"
@@ -181,6 +185,10 @@ def resolve_voice_name(raw: str | None) -> tuple[str | None, str | None]:
         for v in AVAILABLE_VOICES:
             if v.lower() == s:
                 v_name = v
+                if v in FEMALE_VOICES:
+                    new_name = "اليكسا"
+                elif v in MALE_VOICES:
+                    new_name = "علشكا"
                 break
     return v_name, new_name
 
@@ -367,6 +375,21 @@ def _matches_stop_music(text: str) -> bool:
         "stop song",
     )
     return any(p in t for p in phrases)
+
+
+def _detect_voice_switch(text: str) -> str | None:
+    """كشف أوامر تغيير الصوت بالصوت المباشر (بنت / شاب)."""
+    if not text:
+        return None
+    t = _norm_ar(text)
+    triggers = ("غير الصوت", "غير صوت", "حول الصوت", "حول صوت", "بدل الصوت", "بدل صوت", "حول الى", "حول الي", "صير", "رجع صوت", "رجع الصوت")
+    if not any(tr in t for tr in triggers):
+        return None
+    if any(k in t for k in ("بنت", "بنيه", "نسائ", "انثي", "اليكسا", "الكسا")):
+        return "بنت"
+    if any(k in t for k in ("شاب", "ولد", "رجال", "رجل", "ذكر", "علشكا", "علشكه")):
+        return "شاب"
+    return None
 
 
 class _ConvoClosed(Exception):
@@ -1497,6 +1520,18 @@ class VoiceSession:
                         continue
                     if (self.convo_open or woke or not wake_on) and _matches_leave(self.recent_input_text):
                         self.request_leave("voice_text")
+                    if self.convo_open or woke or not wake_on:
+                        target_gender = _detect_voice_switch(self.recent_input_text)
+                        if target_gender:
+                            caller_uid, _ = self._pick_caller()
+                            if self._is_controller(caller_uid):
+                                res = self.apply_settings_update({"voice": target_gender}, caller_uid=caller_uid)
+                                if res.get("updated"):
+                                    self.recent_input_text = ""
+                                    await self.announcements.put(
+                                        f"گول بجملة عراقية قصيرة جداً إنك حوّلت صوتك وصار اسمك {self.wake_word} هسه."
+                                    )
+                                    continue
                 if sc.output_transcription and sc.output_transcription.text:
                     if self._turn_allowed():
                         print("[البوت]", sc.output_transcription.text)
