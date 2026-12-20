@@ -123,7 +123,7 @@ DEFAULT_SETTINGS = {
     "beeps_enabled": True,
     "wake_mode": bool(WAKE_WORD),
     "wake_word": WAKE_WORD,
-    "only_owner": False,
+    "only_owner": True,
 }
 
 
@@ -284,6 +284,10 @@ def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, w
         "10) play_youtube: اذا طلبوا منك تشغيل أغنية أو فيديو من يوتيوب (مثل: شغل، شغلي، حط أغنية، اسمعني، شغل فيديو). لا تغني بدالها، شغّلها بالأداة فوراً. "
         "11) stop_youtube: اذا طلبوا منك توقف الأغنية أو تطفيها أو تسكت الموسيقى (مثل: وقف الأغنية، طفي الأغنية، اوقف الموسيقى، ستوب). "
         "وعندك أيضاً بحث جوجل المباشر للأخبار والطقس والمباريات والمعلومات الحديثة. "
+        "مهم جداً — التعرّف على المتحدث: "
+        "كل ما يناديك شخص بالروم راح توصلك ملاحظة بصيغة [المتحدث الآن: الاسم | الصفة | الذاكرة]. "
+        "هذا هو الشخص الحقيقي اللي دا يحجي وياك هسه! "
+        "تعرّف عليه بذكاء وخاطبه باسمه بشكل طبيعي وعفوي (مثلاً: هلا فلان، تدلل فلان)، واستفد من صفته أو المعلومات المحفوظة عنه بذاكرتك بدون ما تقرأ النص اللي بين الأقواس المربعة بصوت عالي. "
         "مهم جداً — التمييز بين اليوتيوب وكلام البشر: "
         "ميّز بذكاء بين كلام الشخص الحقيقي وبين صوت الأغاني أو اليوتيوب أو الفيديوهات اللي تشتغل بالخلفية أو بالروم. "
         "اذا سمعت غناء أو كلمات أغنية أو صوت فيديو/يوتيوب يشتغل من مايك أحد أو بالخلفية، لا ترد عليه أبداً ولا تعامله كسؤال موجّه الك. "
@@ -299,12 +303,8 @@ def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, w
         s += (
             f" اسمك هو ({wake_word}) وممكن ينادوك فقط بـ {vars_str}. "
             f"اذا سألك احد عن اسمك كول اسمي {wake_word}. "
-            "تعمل بذكاء مثل بشر حقيقي بالروم مع نظام أليكسا: "
-            f"1) في وضع الانتظار: لا تتكلم ولا ترد ولا تصدر اي صوت ابداً الا اذا ناداك شخص باسمك {vars_str}. "
-            "اذا الناس يحجون بيناتهم بدون ما ينادوك، ابقى ساكت تماماً. "
-            f"2) بمجرد ما يناديك شخص باسمك {vars_str}، افتح محادثة وياه وتكلم معه بشكل طبيعي بدون ما يحتاج يعيد اسمك. "
-            f"3) اذا أكثر من شخص ناداك باسمك {vars_str} او انضم للحديث معك، تفاعل وياهم كلهم بذكاء مثل بشر حقيقي قاعد ويا أصدقائه — "
-            "تجاوب كل واحد على كلامه وتميّز بينهم بلطف وعفوية، واذا صار كلام جانبي مو موجّه الك لا تقاطعهم."
+            f"قاعدة صارمة جداً: لا تتكلم ولا ترد ولا تصدر أي صوت أبداً إلا إذا ناداك الشخص باسمك {vars_str} بشكل صريح. "
+            "أي كلام بدون ما يذكر اسمك تجاهله تماماً وابقى ساكت."
         )
     return s
 
@@ -810,6 +810,21 @@ def _clean_music_query(text: str) -> str:
     return s or text
 
 
+def _title_similarity(a: str, b: str) -> float:
+    """حساب نسبة تطابق الكلمات بين عنوانين لتفادي تشغيل أغنية مختلفة عن الرابط."""
+    sa = {w for w in _norm_ar(_clean_music_query(a)).split() if len(w) >= 2}
+    sb = {w for w in _norm_ar(_clean_music_query(b)).split() if len(w) >= 2}
+    if not sa or not sb:
+        return 0.0
+    common = sa & sb
+    return len(common) / min(len(sa), len(sb))
+
+
+def _is_youtube_url(url: str) -> bool:
+    u = url.lower()
+    return any(d in u for d in ("youtube.com/", "youtu.be/", "music.youtube.com/"))
+
+
 def _extract_via_pytubefix(query: str) -> tuple[str | None, str | None, str | None]:
     """استخراج صوت يوتيوب عبر pytubefix مع توليد PO Token تلقائياً بدون كوكيز."""
     try:
@@ -819,13 +834,16 @@ def _extract_via_pytubefix(query: str) -> tuple[str | None, str | None, str | No
 
     try:
         is_url = query.startswith(("http://", "https://"))
+        if is_url and not _is_youtube_url(query):
+            return None, None, None
         url = query
         if not is_url:
             sr = Search(query)
             if not sr.videos:
                 return None, None, "لم يتم العثور على نتائج في يوتيوب"
             url = sr.videos[0].watch_url
-        for client in ("WEB", "ANDROID_VR", "MWEB"):
+        last = "فشل استخراج الصوت من يوتيوب"
+        for client in ("WEB", "ANDROID_VR", "MWEB", "TV"):
             try:
                 yt = YouTube(url, client)
                 stream = yt.streams.get_audio_only()
@@ -839,9 +857,41 @@ def _extract_via_pytubefix(query: str) -> tuple[str | None, str | None, str | No
 
 
 def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | None]:
-    """استخراج رابط الصوت بدون كوكيز عبر 3 محركات تلقائية: pytubefix (PO Token) -> yt-dlp -> SoundCloud."""
+    """استخراج رابط الصوت بدقة: إذا كان رابطاً يشغّل نفس الرابط فقط ولا يشغّل أغنية مختلفة عشوائياً."""
     is_url = query.startswith(("http://", "https://"))
+    is_yt_url = is_url and _is_youtube_url(query)
     last_err = None
+
+    try:
+        import yt_dlp
+    except ImportError:
+        yt_dlp = None
+
+    base_opts = {
+        "format": "bestaudio/best",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": False,
+    }
+    proxy = os.getenv("YT_PROXY", "").strip()
+    if proxy:
+        base_opts["proxy"] = proxy
+
+    # إذا كان رابطاً من غير يوتيوب (مثل SoundCloud أو رابط صوتي مباشر): شغّله مباشرة عبر yt-dlp
+    if is_url and not is_yt_url:
+        if yt_dlp is None:
+            return None, None, "مكتبة yt-dlp غير مثبتة"
+        try:
+            with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
+                info = ydl.extract_info(query, download=False)
+                stream_url, title = _pick_stream_url(info)
+                if stream_url:
+                    print(f"[موسيقى] تم الجلب من الرابط المباشر: {title}")
+                    return stream_url, title or query, None
+        except Exception as e:
+            return None, None, f"تعذّر تشغيل الرابط: {e}"
+        return None, None, "تعذّر استخراج الصوت من هذا الرابط"
 
     # 1) المحرك الأول: pytubefix (يولّد PO Token تلقائياً بـ Node.js بدون كوكيز)
     stream_url, title, err = _extract_via_pytubefix(query)
@@ -850,27 +900,11 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | No
         return stream_url, title or query, None
     if err:
         last_err = err
-        print(f"[موسيقى] pytubefix فشل، جاري تجربة البديل: {err[:120]}")
+        print(f"[موسيقى] pytubefix فشل: {err[:120]}")
 
-    # 2) المحرك الثاني: yt-dlp (mweb / android_vr / tv_embedded)
-    try:
-        import yt_dlp
-    except ImportError:
-        yt_dlp = None
-
+    # 2) المحرك الثاني: yt-dlp المباشر على نفس رابط/بحث يوتيوب
     if yt_dlp is not None:
-        base_opts = {
-            "format": "bestaudio/best",
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "extract_flat": False,
-        }
-        proxy = os.getenv("YT_PROXY", "").strip()
-        if proxy:
-            base_opts["proxy"] = proxy
-
-        yt_target = query if is_url else f"ytsearch1:{query}"
+        yt_target = query if is_yt_url else f"ytsearch1:{query}"
         yt_opts = dict(base_opts)
         yt_opts["extractor_args"] = {"youtube": {"player_client": ["mweb", "android_vr", "tv_embedded"]}}
         try:
@@ -882,30 +916,48 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | No
                     return stream_url, title or query, None
         except Exception as e:
             last_err = str(e)
-            print(f"[موسيقى] yt-dlp يوتيوب فشل، جاري التحويل لـ SoundCloud بدون كوكيز: {last_err[:120]}")
+            print(f"[موسيقى] yt-dlp يوتيوب فشل: {last_err[:120]}")
 
-        # 3) المحرك الثالث: SoundCloud بدون كوكيز وبلا حظر سيرفرات
-        sc_base = query
-        if is_url:
+        # 3) المحرك الثالث: SoundCloud بدون كوكيز
+        if is_yt_url:
+            # للروابط: نبحث فقط عن نفس العنوان بالضبط ونتحقق من تطابقه حتى ما يشغّل أغنية مختلفة!
             yt_title = _oembed_youtube_title(query)
             if yt_title:
-                sc_base = yt_title
-
-        cleaned = _clean_music_query(sc_base)
-        words = cleaned.split()
-        candidates = [cleaned]
-        if len(words) > 3:
-            candidates.append(" ".join(words[-3:]))
-            candidates.append(" ".join(words[:3]))
-
-        for cand in dict.fromkeys(c for c in candidates if c):
+                cleaned = _clean_music_query(yt_title)
+                try:
+                    with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
+                        info = ydl.extract_info(f"scsearch3:{cleaned}", download=False)
+                        entries = (info or {}).get("entries") or []
+                        best_entry = None
+                        best_score = 0.0
+                        for ent in entries:
+                            if not ent:
+                                continue
+                            sc = _title_similarity(yt_title, ent.get("title") or "")
+                            if sc > best_score:
+                                best_score = sc
+                                best_entry = ent
+                        if best_entry and best_score >= 0.55:
+                            s_url, s_title = _pick_stream_url(best_entry)
+                            if s_url:
+                                print(f"[موسيقى] تطابق SoundCloud ({best_score:.0%}): {s_title}")
+                                return s_url, s_title or yt_title, None
+                except Exception as e:
+                    last_err = str(e)
+            return None, None, (
+                "يوتيوب حظر تشغيل هذا الرابط المباشر على السيرفر وما لگيت نفس الأغنية بالضبط على SoundCloud "
+                "— جرّب رابط SoundCloud أو اكتب اسم الأغنية مباشرة."
+            )
+        else:
+            # للبحث بالاسم: نبحث بـ SoundCloud بالعنوان الكامل أولاً
+            cleaned = _clean_music_query(query)
             try:
                 with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
-                    info = ydl.extract_info(f"scsearch1:{cand}", download=False)
+                    info = ydl.extract_info(f"scsearch1:{cleaned}", download=False)
                     stream_url, title = _pick_stream_url(info)
                     if stream_url:
-                        print(f"[موسيقى] تم الجلب عبر SoundCloud ({cand}): {title}")
-                        return stream_url, title or cand, None
+                        print(f"[موسيقى] تم الجلب عبر SoundCloud ({cleaned}): {title}")
+                        return stream_url, title or cleaned, None
             except Exception as e:
                 last_err = str(e)
 
@@ -970,7 +1022,7 @@ class VoiceSession:
         self.convo_timeout: float = float(cfg.get("convo_timeout", CONVO_TIMEOUT))
         self.admin_only_leave: bool = bool(cfg.get("admin_only_leave", ADMIN_ONLY_LEAVE))
         self.beeps_enabled: bool = bool(cfg.get("beeps_enabled", True))
-        self.only_owner: bool = bool(cfg.get("only_owner", False))
+        self.only_owner: bool = bool(cfg.get("only_owner", True))
         default_ww = "اليكسا" if self.voice_name in FEMALE_VOICES else WAKE_WORD
         self.wake_word: str = str(cfg.get("wake_word") or default_ww)
         self.wake_mode: bool = bool(cfg.get("wake_mode", bool(WAKE_WORD)))
@@ -981,6 +1033,8 @@ class VoiceSession:
         self.turn_woke: bool = False
         self.allow_greeting_audio: bool = False
         self.allow_music_reply: bool = False
+        self._last_ai_speaker_uid: int | None = None
+        self._last_ai_speaker_at: float = 0.0
         self.pending_audio: list[bytes] = []
         self.recent_input_text: str = ""
         self.recent_speakers: list[tuple[float, int, str, float]] = []
@@ -1102,7 +1156,7 @@ class VoiceSession:
             sess.convo_timeout = float(saved.get("convo_timeout", CONVO_TIMEOUT))
             sess.admin_only_leave = bool(saved.get("admin_only_leave", ADMIN_ONLY_LEAVE))
             sess.beeps_enabled = bool(saved.get("beeps_enabled", True))
-            sess.only_owner = bool(saved.get("only_owner", False))
+            sess.only_owner = bool(saved.get("only_owner", True))
             sess.wake_mode = bool(saved.get("wake_mode", bool(WAKE_WORD)))
             if need_reconnect:
                 sess.reconnect_requested = True
@@ -1178,18 +1232,64 @@ class VoiceSession:
     def touch_activity(self):
         self.last_activity = time.monotonic()
 
+    def _build_speaker_hint(self, uid: int | None, name: str) -> str | None:
+        if not name:
+            return None
+        role = "عضو بالروم"
+        if uid == OWNER_ID:
+            role = "المطور وصاحب البوت"
+        elif uid == self.owner_id:
+            role = "الشخص اللي صعّدك للروم"
+        mem_txt = ""
+        guild = getattr(self.vc, "guild", None)
+        if guild:
+            mem = get_guild_memories(guild.id)
+            notes = mem.get(name)
+            if not notes:
+                n_norm = _norm_ar(name)
+                for k, v in mem.items():
+                    if _norm_ar(k) == n_norm or n_norm in _norm_ar(k):
+                        notes = v
+                        break
+            if notes:
+                mem_txt = " | معلومات محفوظة عنه: " + "، ".join(notes[:5])
+        return f"[المتحدث الآن: {name} | الصفة: {role}{mem_txt}]"
+
+    async def _notify_speaker_to_ai(self, session, force: bool = False):
+        uid, name = self._pick_caller()
+        if not name:
+            return
+        now = time.monotonic()
+        if not force and uid == self._last_ai_speaker_uid and (now - self._last_ai_speaker_at) < 8.0:
+            return
+        hint = self._build_speaker_hint(uid, name)
+        if not hint:
+            return
+        self._last_ai_speaker_uid = uid
+        self._last_ai_speaker_at = now
+        try:
+            await session.send_client_content(
+                turns=types.Content(role="user", parts=[types.Part(text=hint)]),
+                turn_complete=False,
+            )
+            print(f"[تمييز المتحدث] {hint}")
+        except Exception as e:
+            print("speaker hint err:", repr(e))
+
     def _turn_allowed(self) -> bool:
         # أثناء تشغيل الأغنية: نمنع الرد على أي كلام عادي، ونسمح فقط بردود تخص الأغاني
         if self.player.is_playing_music():
             return self.allow_music_reply
-        if self.allow_greeting_audio or self.turn_woke or self.allow_music_reply:
+        if self.allow_greeting_audio or self.allow_music_reply:
             return True
-        if not self._wake_active():
-            return True
-        if not self.convo_open or not self.active_users:
-            return False
-        uid, _ = self._pick_caller()
-        return uid in self.active_users
+        if self.only_owner:
+            uid, _ = self._pick_caller()
+            if uid is not None and not self._is_controller(uid):
+                return False
+        # نظام النداء الصارم: لا يرد على أي كلام عشوائي إلا إذا ناداه بالاسم في هذه الجملة
+        if self._wake_active():
+            return self.turn_woke
+        return True
 
     async def play_youtube_query(self, query: str) -> tuple[bool, str]:
         stream_url, title, err = await asyncio.to_thread(_extract_youtube_audio, query)
@@ -1640,6 +1740,9 @@ class VoiceSession:
                     woke = wake_on and _matches_wake(self.recent_input_text, self.wake_word)
                     if woke:
                         self.open_convo("wake_word")
+                        await self._notify_speaker_to_ai(session, force=True)
+                    elif not wake_on:
+                        await self._notify_speaker_to_ai(session, force=False)
                     if (self.convo_open or woke or not wake_on) and _matches_stop(self.recent_input_text):
                         self.request_close_convo("voice_stop")
                         continue
@@ -1770,7 +1873,7 @@ class ControlPanelView(discord.ui.View):
     def _sync_labels(self):
         cfg = load_bot_settings()
         sess = self._get_sess()
-        only_owner = sess.only_owner if sess else bool(cfg.get("only_owner", False))
+        only_owner = sess.only_owner if sess else bool(cfg.get("only_owner", True))
         wake_word = sess.wake_word if sess else str(cfg.get("wake_word", WAKE_WORD))
         wake_mode = sess.wake_mode if sess else bool(cfg.get("wake_mode", True))
 
@@ -1782,7 +1885,7 @@ class ControlPanelView(discord.ui.View):
     def build_embed(self) -> discord.Embed:
         cfg = load_bot_settings()
         sess = self._get_sess()
-        only_owner = sess.only_owner if sess else bool(cfg.get("only_owner", False))
+        only_owner = sess.only_owner if sess else bool(cfg.get("only_owner", True))
         wake_word = sess.wake_word if sess else str(cfg.get("wake_word", WAKE_WORD))
         voice = sess.voice_name if sess else str(cfg.get("voice", VOICE))
         wake_mode = sess.wake_mode if sess else bool(cfg.get("wake_mode", True))
