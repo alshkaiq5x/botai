@@ -90,6 +90,9 @@ _candidates = [
     "gemini-2.5-flash-native-audio-preview-12-2025",
 ]
 MODELS = list(dict.fromkeys(m for m in _candidates if m))
+# ضع هنا معرفك الخاص (ID)
+OWNER_ID = 1242217463756881994
+
 VOICE = os.getenv("GEMINI_VOICE", "Charon")  # Puck, Charon, Kore, Fenrir, Aoede, Zephyr...
 WAKE_WORD = os.getenv("WAKE_WORD", "علشكا").strip()  # فارغ = يرد على كل كلام
 LISTEN_ALL = os.getenv("LISTEN_ALL", "1") == "1"  # 1 = يسمع كل من بالروم
@@ -120,6 +123,7 @@ DEFAULT_SETTINGS = {
     "beeps_enabled": True,
     "wake_mode": bool(WAKE_WORD),
     "wake_word": WAKE_WORD,
+    "only_owner": False,
 }
 
 
@@ -257,6 +261,7 @@ def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, w
     style_desc = VOICE_STYLES.get(style_key, VOICE_STYLES["عراقي"])
     s = (
         f"انت {wake_word}، صديق ذكي وعفوي تتكلم مثل بشر حقيقي داخل روم صوتي بدسكورد. "
+        "عندك شخصية ثابتة باسمك الحالي، ولازم تلتزم باسمك وما تقلد غير شخصيات أو أسماء نهائياً. "
         + style_desc
         + " لا تقرأ رموز او ايموجي. اذا انقاطعت اسكت فوراً. "
         "عندك أدوات ذكية استخدمها عند الحاجة: "
@@ -623,6 +628,7 @@ class VoiceSession:
         self.convo_timeout: float = float(cfg.get("convo_timeout", CONVO_TIMEOUT))
         self.admin_only_leave: bool = bool(cfg.get("admin_only_leave", ADMIN_ONLY_LEAVE))
         self.beeps_enabled: bool = bool(cfg.get("beeps_enabled", True))
+        self.only_owner: bool = bool(cfg.get("only_owner", False))
         self.wake_mode: bool = bool(cfg.get("wake_mode", bool(WAKE_WORD)))
         self.wake_word: str = str(cfg.get("wake_word", WAKE_WORD))
         self.scores: dict[str, int] = {}
@@ -679,7 +685,9 @@ class VoiceSession:
         return True
 
     def _wake_active(self) -> bool:
-        return bool(WAKE_WORD) and self.wake_mode
+        if self.only_owner:
+            return True
+        return bool(self.wake_word) and self.wake_mode
 
     def request_close_convo(self, reason: str):
         print(f"[محادثة] إغلاق فوري [{reason}]")
@@ -734,6 +742,12 @@ class VoiceSession:
             else:
                 denied.append("admin_only_leave")
 
+        if args.get("only_owner") is not None:
+            if bypass_auth or caller_uid == self.owner_id:
+                updates["only_owner"] = bool(args["only_owner"])
+            else:
+                denied.append("only_owner")
+
         saved = save_bot_settings(updates) if updates else load_bot_settings()
         # تطبيق التغييرات على كل جلسات البوت النشطة فوراً
         for sess in list(bot.session_objs.values()):
@@ -743,6 +757,7 @@ class VoiceSession:
             sess.convo_timeout = float(saved.get("convo_timeout", CONVO_TIMEOUT))
             sess.admin_only_leave = bool(saved.get("admin_only_leave", ADMIN_ONLY_LEAVE))
             sess.beeps_enabled = bool(saved.get("beeps_enabled", True))
+            sess.only_owner = bool(saved.get("only_owner", False))
             sess.wake_mode = bool(saved.get("wake_mode", bool(WAKE_WORD)))
             if need_reconnect:
                 sess.reconnect_requested = True
@@ -788,6 +803,8 @@ class VoiceSession:
         self.active_timers.clear()
 
     def note_speaker(self, user, energy: float = 200.0):
+        if self.only_owner and user.id != self.owner_id:
+            return
         now = time.monotonic()
         name = getattr(user, "display_name", str(user.id))
         self.last_speaker_id = user.id
@@ -1177,6 +1194,14 @@ class VoiceSession:
             return {"scores": dict(sorted(self.scores.items(), key=lambda kv: kv[1], reverse=True))}
 
         if name == "change_bot_settings":
+            # إذا طلب "رد بس علي" أو "حصر الرد"، نترجمها لـ only_owner=True
+            raw_only = args.get("only_owner")
+            if raw_only is None:
+                txt = _norm_ar(str(args).lower())
+                if any(k in txt for k in ("رد بس علي", "بس اني", "فقط اني", "تجاهل الباقين")):
+                    args["only_owner"] = True
+                elif any(k in txt for k in ("رد على الكل", "الكل يحجون", "اسمع الكل")):
+                    args["only_owner"] = False
             return self.apply_settings_update(args, caller_uid=caller_uid)
 
         return {"status": "unknown_tool"}
