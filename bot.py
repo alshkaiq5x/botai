@@ -287,7 +287,7 @@ def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, w
         "مهم جداً — التمييز بين اليوتيوب وكلام البشر: "
         "ميّز بذكاء بين كلام الشخص الحقيقي وبين صوت الأغاني أو اليوتيوب أو الفيديوهات اللي تشتغل بالخلفية أو بالروم. "
         "اذا سمعت غناء أو كلمات أغنية أو صوت فيديو/يوتيوب يشتغل من مايك أحد أو بالخلفية، لا ترد عليه أبداً ولا تعامله كسؤال موجّه الك. "
-        "رد فقط على كلام الشخص الحقيقي اللي يوجّه الكلام الك."
+        "وأثناء ما تكون أنت مشغّل أغنية بالروم: لا ترد ولا تتكلم بأي موضوع ثاني نهائياً — استجب فقط للأوامر اللي تخص الأغاني (تشغيل أغنية ثانية أو إيقاف الأغنية)."
     )
     if wake_word and wake_mode:
         w_norm = _norm_ar(wake_word)
@@ -371,10 +371,24 @@ def _matches_stop_music(text: str) -> bool:
         "طفي اليوتيوب",
         "وقف الصوت",
         "ستوب اغنيه",
+        "طفي الاغاني",
+        "وقف الاغاني",
         "stop music",
         "stop song",
     )
     return any(p in t for p in phrases)
+
+
+def _detect_volume_cmd(text: str) -> float | None:
+    """كشف أوامر رفع أو خفض صوت الأغنية."""
+    if not text:
+        return None
+    t = _norm_ar(text)
+    if any(k in t for k in ("علي الصوت", "ارفع الصوت", "زيد الصوت", "عالي الصوت", "volume up")):
+        return 0.2
+    if any(k in t for k in ("وطي الصوت", "ناصي الصوت", "خفض الصوت", "نزل الصوت", "قلل الصوت", "volume down")):
+        return -0.2
+    return None
 
 
 def _detect_voice_switch(text: str) -> str | None:
@@ -602,15 +616,17 @@ FRAME_BYTES = 3840  # 20ms من 48kHz ستيريو 16-bit
 
 
 class PlaybackSource(discord.AudioSource):
-    """يمزج صوت Gemini (24kHz مونو) مع صوت يوتيوب (48kHz ستيريو) مع خفض تلقائي للموسيقى أثناء كلام البوت."""
+    """يمزج صوت Gemini (24kHz مونو) مع صوت يوتيوب (48kHz ستيريو) بشكل غير حاجز (non-blocking)."""
 
     def __init__(self):
         self.buf = bytearray()
+        self.music_buf = bytearray()
         self.lock = threading.Lock()
         self.empty_reads = 0
         self.yt_proc = None
         self.yt_title: str = ""
         self.music_volume: float = 0.55
+        self._music_gen: int = 0
 
     def push(self, pcm24k: bytes):
         pcm24k = pcm24k[: len(pcm24k) // 2 * 2]
@@ -627,7 +643,8 @@ class PlaybackSource(discord.AudioSource):
 
     def is_playing_music(self) -> bool:
         with self.lock:
-            return self.yt_proc is not None and self.yt_proc.poll() is None
+            proc_alive = self.yt_proc is not None and self.yt_proc.poll() is None
+            return proc_alive or bool(self.music_buf)
 
     def start_music(self, stream_url: str, title: str = ""):
         import subprocess
@@ -647,15 +664,49 @@ class PlaybackSource(discord.AudioSource):
         ]
         proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         with self.lock:
+            self._music_gen += 1
+            gen = self._music_gen
             self.yt_proc = proc
             self.yt_title = title
+            self.music_buf.clear()
             self.empty_reads = 0
+
+        def _pump():
+            try:
+                while True:
+                    # منع تضخم البافر في الذاكرة (حد أقصى ~2 ثانية)
+                    while True:
+                        with self.lock:
+                            if gen != self._music_gen or self.yt_proc is not proc:
+                                return
+                            buf_len = len(self.music_buf)
+                        if buf_len < FRAME_BYTES * 100:
+                            break
+                        time.sleep(0.05)
+                    data = proc.stdout.read(FRAME_BYTES * 4)
+                    if not data:
+                        break
+                    with self.lock:
+                        if gen != self._music_gen or self.yt_proc is not proc:
+                            return
+                        self.music_buf.extend(data)
+            except Exception:
+                pass
+            finally:
+                with self.lock:
+                    if gen == self._music_gen and self.yt_proc is proc:
+                        self.yt_proc = None
+                        self.yt_title = ""
+
+        threading.Thread(target=_pump, daemon=True).start()
 
     def stop_music(self):
         with self.lock:
+            self._music_gen += 1
             proc = self.yt_proc
             self.yt_proc = None
             self.yt_title = ""
+            self.music_buf.clear()
         if proc is not None:
             try:
                 proc.terminate()
@@ -669,20 +720,19 @@ class PlaybackSource(discord.AudioSource):
                 pass
 
     def _read_music_frame(self) -> bytes | None:
-        proc = self.yt_proc
-        if proc is None or proc.stdout is None:
-            return None
-        try:
-            data = proc.stdout.read(FRAME_BYTES)
-            if not data:
-                self.stop_music()
-                return None
-            if len(data) < FRAME_BYTES:
-                data = data + b"\x00" * (FRAME_BYTES - len(data))
-            return data
-        except Exception:
-            self.stop_music()
-            return None
+        with self.lock:
+            if len(self.music_buf) >= FRAME_BYTES:
+                chunk = bytes(self.music_buf[:FRAME_BYTES])
+                del self.music_buf[:FRAME_BYTES]
+                return chunk
+            if self.music_buf and self.yt_proc is None:
+                chunk = bytes(self.music_buf) + b"\x00" * (FRAME_BYTES - len(self.music_buf))
+                self.music_buf.clear()
+                return chunk
+            if self.yt_proc is not None and self.yt_proc.poll() is None:
+                # ffmpeg بعده يبافر، نرجع سكوت 20ms بدون ما نوقف صوت البوت أو نعطل الثريد
+                return b"\x00" * FRAME_BYTES
+        return None
 
     def read(self) -> bytes:
         voice_chunk = None
@@ -921,7 +971,8 @@ class VoiceSession:
         self.admin_only_leave: bool = bool(cfg.get("admin_only_leave", ADMIN_ONLY_LEAVE))
         self.beeps_enabled: bool = bool(cfg.get("beeps_enabled", True))
         self.only_owner: bool = bool(cfg.get("only_owner", False))
-        self.wake_word: str = str(cfg.get("wake_word", WAKE_WORD))
+        default_ww = "اليكسا" if self.voice_name in FEMALE_VOICES else WAKE_WORD
+        self.wake_word: str = str(cfg.get("wake_word") or default_ww)
         self.wake_mode: bool = bool(cfg.get("wake_mode", bool(WAKE_WORD)))
         self.scores: dict[str, int] = {}
         self.active_timers: list[asyncio.Task] = []
@@ -929,6 +980,7 @@ class VoiceSession:
         self.active_users: dict[int, str] = {}
         self.turn_woke: bool = False
         self.allow_greeting_audio: bool = False
+        self.allow_music_reply: bool = False
         self.pending_audio: list[bytes] = []
         self.recent_input_text: str = ""
         self.recent_speakers: list[tuple[float, int, str, float]] = []
@@ -1127,14 +1179,11 @@ class VoiceSession:
         self.last_activity = time.monotonic()
 
     def _turn_allowed(self) -> bool:
-        if self.allow_greeting_audio or self.turn_woke:
-            return True
-        # أثناء تشغيل موسيقى يوتيوب: لا نرد بدون نداء صريح أو محادثة مفتوحة حتى ما يرد على كلمات الأغنية
+        # أثناء تشغيل الأغنية: نمنع الرد على أي كلام عادي، ونسمح فقط بردود تخص الأغاني
         if self.player.is_playing_music():
-            if not self.convo_open or not self.active_users:
-                return False
-            uid, _ = self._pick_caller()
-            return uid in self.active_users
+            return self.allow_music_reply
+        if self.allow_greeting_audio or self.turn_woke or self.allow_music_reply:
+            return True
         if not self._wake_active():
             return True
         if not self.convo_open or not self.active_users:
@@ -1148,6 +1197,12 @@ class VoiceSession:
             print(f"[يوتيوب] خطأ: {err}")
             return False, err or "فشل البحث في يوتيوب"
         try:
+            # إغلاق المحادثة العادية والدخول بوضع الأغاني فقط
+            self.convo_open = False
+            self.active_users.clear()
+            self.turn_woke = False
+            self.pending_audio.clear()
+            self.allow_music_reply = True
             self.player.start_music(stream_url, title or query)
             if not self.vc.is_playing() and self._ensure_dave_ready():
                 self.vc.play(self.player)
@@ -1162,6 +1217,7 @@ class VoiceSession:
         was_playing = self.player.is_playing_music()
         self.player.stop_music()
         if was_playing:
+            self.allow_music_reply = True
             print("[يوتيوب] تم إيقاف الأغنية")
         return was_playing
 
@@ -1567,14 +1623,23 @@ class VoiceSession:
                     txt = sc.input_transcription.text
                     print("[سمعتك]", txt)
                     self.recent_input_text = (self.recent_input_text + " " + txt)[-200:]
+                    # أثناء تشغيل الأغنية: استجب فقط لأوامر الأغاني (إيقاف، رفع/خفض الصوت، تشغيل أغنية ثانية) وتجاهل أي كلام ثاني
+                    if self.player.is_playing_music():
+                        if _matches_stop_music(self.recent_input_text):
+                            self.stop_youtube_music()
+                            self.recent_input_text = ""
+                            continue
+                        vol_delta = _detect_volume_cmd(self.recent_input_text)
+                        if vol_delta is not None:
+                            self.player.music_volume = max(0.15, min(1.0, self.player.music_volume + vol_delta))
+                            print(f"[موسيقى] تم تعديل الصوت إلى {int(self.player.music_volume * 100)}%")
+                            self.recent_input_text = ""
+                            continue
+                        continue
                     wake_on = self._wake_active()
                     woke = wake_on and _matches_wake(self.recent_input_text, self.wake_word)
                     if woke:
                         self.open_convo("wake_word")
-                    if self.player.is_playing_music() and _matches_stop_music(self.recent_input_text):
-                        self.stop_youtube_music()
-                        self.recent_input_text = ""
-                        continue
                     if (self.convo_open or woke or not wake_on) and _matches_stop(self.recent_input_text):
                         self.request_close_convo("voice_stop")
                         continue
@@ -1620,6 +1685,7 @@ class VoiceSession:
                     self.recent_input_text = ""
                     self.turn_woke = False
                     self.allow_greeting_audio = False
+                    self.allow_music_reply = False
 
 
 class Bot(discord.Client):
