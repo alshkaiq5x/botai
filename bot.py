@@ -751,53 +751,113 @@ def _pick_stream_url(info: dict | None) -> tuple[str | None, str | None]:
     return stream_url, info.get("title")
 
 
+def _clean_music_query(text: str) -> str:
+    """تنظيف اسم الأغنية من الرموز والإيموجي والأرقام العشوائية لتحسين البحث."""
+    import re
+    s = re.sub(r"[^\w\s\u0600-\u06FF]", " ", text)
+    s = re.sub(r"\b20\d{2}\b", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s or text
+
+
+def _extract_via_pytubefix(query: str) -> tuple[str | None, str | None, str | None]:
+    """استخراج صوت يوتيوب عبر pytubefix مع توليد PO Token تلقائياً بدون كوكيز."""
+    try:
+        from pytubefix import YouTube, Search
+    except ImportError:
+        return None, None, "pytubefix غير مثبتة"
+
+    try:
+        is_url = query.startswith(("http://", "https://"))
+        url = query
+        if not is_url:
+            sr = Search(query)
+            if not sr.videos:
+                return None, None, "لم يتم العثور على نتائج في يوتيوب"
+            url = sr.videos[0].watch_url
+        for client in ("WEB", "ANDROID_VR", "MWEB"):
+            try:
+                yt = YouTube(url, client)
+                stream = yt.streams.get_audio_only()
+                if stream and stream.url:
+                    return stream.url, (yt.title or query), None
+            except Exception as e:
+                last = str(e)
+        return None, None, last
+    except Exception as e:
+        return None, None, str(e)
+
+
 def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | None]:
-    """استخراج رابط الصوت بدون كوكيز: يجرب يوتيوب أولاً ثم يحول تلقائياً إلى SoundCloud إذا حظر يوتيوب السيرفر."""
+    """استخراج رابط الصوت بدون كوكيز عبر 3 محركات تلقائية: pytubefix (PO Token) -> yt-dlp -> SoundCloud."""
+    is_url = query.startswith(("http://", "https://"))
+    last_err = None
+
+    # 1) المحرك الأول: pytubefix (يولّد PO Token تلقائياً بـ Node.js بدون كوكيز)
+    stream_url, title, err = _extract_via_pytubefix(query)
+    if stream_url:
+        print(f"[موسيقى] تم الجلب عبر pytubefix: {title}")
+        return stream_url, title or query, None
+    if err:
+        last_err = err
+        print(f"[موسيقى] pytubefix فشل، جاري تجربة البديل: {err[:120]}")
+
+    # 2) المحرك الثاني: yt-dlp (mweb / android_vr / tv_embedded)
     try:
         import yt_dlp
     except ImportError:
-        return None, None, "مكتبة yt-dlp غير مثبتة"
+        yt_dlp = None
 
-    is_url = query.startswith(("http://", "https://"))
-    base_opts = {
-        "format": "bestaudio/best",
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "extract_flat": False,
-    }
+    if yt_dlp is not None:
+        base_opts = {
+            "format": "bestaudio/best",
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": False,
+        }
+        proxy = os.getenv("YT_PROXY", "").strip()
+        if proxy:
+            base_opts["proxy"] = proxy
 
-    last_err = None
+        yt_target = query if is_url else f"ytsearch1:{query}"
+        yt_opts = dict(base_opts)
+        yt_opts["extractor_args"] = {"youtube": {"player_client": ["mweb", "android_vr", "tv_embedded"]}}
+        try:
+            with yt_dlp.YoutubeDL(yt_opts) as ydl:
+                info = ydl.extract_info(yt_target, download=False)
+                stream_url, title = _pick_stream_url(info)
+                if stream_url:
+                    print(f"[موسيقى] تم الجلب عبر yt-dlp: {title}")
+                    return stream_url, title or query, None
+        except Exception as e:
+            last_err = str(e)
+            print(f"[موسيقى] yt-dlp يوتيوب فشل، جاري التحويل لـ SoundCloud بدون كوكيز: {last_err[:120]}")
 
-    # 1) محاولة يوتيوب بعملاء لا يطلبون كوكيز (android_vr / tv_embedded)
-    yt_target = query if is_url else f"ytsearch1:{query}"
-    yt_opts = dict(base_opts)
-    yt_opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv_embedded", "ios"]}}
-    try:
-        with yt_dlp.YoutubeDL(yt_opts) as ydl:
-            info = ydl.extract_info(yt_target, download=False)
-            stream_url, title = _pick_stream_url(info)
-            if stream_url:
-                return stream_url, title or query, None
-    except Exception as e:
-        last_err = str(e)
-        print(f"[يوتيوب] تعذّر البث المباشر من يوتيوب، جاري التحويل لـ SoundCloud بدون كوكيز: {last_err[:120]}")
+        # 3) المحرك الثالث: SoundCloud بدون كوكيز وبلا حظر سيرفرات
+        sc_base = query
+        if is_url:
+            yt_title = _oembed_youtube_title(query)
+            if yt_title:
+                sc_base = yt_title
 
-    # 2) بديل تلقائي بدون كوكيز وبلا حظر سيرفرات: SoundCloud
-    sc_query = query
-    if is_url:
-        yt_title = _oembed_youtube_title(query)
-        if yt_title:
-            sc_query = yt_title
-    sc_opts = dict(base_opts)
-    try:
-        with yt_dlp.YoutubeDL(sc_opts) as ydl:
-            info = ydl.extract_info(f"scsearch1:{sc_query}", download=False)
-            stream_url, title = _pick_stream_url(info)
-            if stream_url:
-                return stream_url, title or sc_query, None
-    except Exception as e:
-        last_err = str(e)
+        cleaned = _clean_music_query(sc_base)
+        words = cleaned.split()
+        candidates = [cleaned]
+        if len(words) > 3:
+            candidates.append(" ".join(words[-3:]))
+            candidates.append(" ".join(words[:3]))
+
+        for cand in dict.fromkeys(c for c in candidates if c):
+            try:
+                with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
+                    info = ydl.extract_info(f"scsearch1:{cand}", download=False)
+                    stream_url, title = _pick_stream_url(info)
+                    if stream_url:
+                        print(f"[موسيقى] تم الجلب عبر SoundCloud ({cand}): {title}")
+                        return stream_url, title or cand, None
+            except Exception as e:
+                last_err = str(e)
 
     return None, None, last_err or "لم يتم العثور على الأغنية"
 
