@@ -515,6 +515,7 @@ def build_live_config(
     voice_name: str = VOICE,
     style_key: str = "عراقي",
     use_search: bool = True,
+    use_play_youtube: bool = False,
     wake_mode: bool = True,
     wake_word: str = "علشكا",
 ) -> types.LiveConnectConfig:
