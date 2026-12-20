@@ -880,10 +880,39 @@ def _extract_via_pytubefix(query: str) -> tuple[str | None, str | None, str | No
         return None, None, str(e)
 
 
+_COOKIE_FILE_CACHE: str | None = None
+
+
+def _get_yt_cookiefile() -> str | None:
+    """تحميل كوكيز يوتيوب من متغير YOUTUBE_COOKIES على Railway أو من ملف cookies.txt إن وجد."""
+    global _COOKIE_FILE_CACHE
+    if _COOKIE_FILE_CACHE and os.path.exists(_COOKIE_FILE_CACHE):
+        return _COOKIE_FILE_CACHE
+    raw = os.getenv("YOUTUBE_COOKIES", "").strip()
+    if raw:
+        try:
+            if "\\n" in raw and "\n" not in raw:
+                raw = raw.replace("\\n", "\n")
+            path = "/tmp/yt_cookies.txt" if os.path.isdir("/tmp") else "yt_cookies.txt"
+            Path(path).write_text(raw, encoding="utf-8")
+            _COOKIE_FILE_CACHE = path
+            print("[موسيقى] تم تحميل YOUTUBE_COOKIES من متغيرات البيئة")
+            return path
+        except Exception as e:
+            print("[موسيقى] خطأ كتابة الكوكيز:", repr(e))
+    for cand in (_data_dir / "cookies.txt", Path("cookies.txt")):
+        if cand.exists() and cand.stat().st_size > 20:
+            _COOKIE_FILE_CACHE = str(cand)
+            print(f"[موسيقى] تم تحميل الكوكيز من الملف: {cand}")
+            return _COOKIE_FILE_CACHE
+    return None
+
+
 def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | None]:
-    """استخراج رابط الصوت بدقة: إذا كان رابطاً يشغّل نفس الرابط فقط ولا يشغّل أغنية مختلفة عشوائياً."""
+    """استخراج رابط الصوت بدقة: يدعم SoundCloud بدون كوكيز، وروابط يوتيوب (مع كوكيز اختيارية أو pytubefix)."""
     is_url = query.startswith(("http://", "https://"))
     is_yt_url = is_url and _is_youtube_url(query)
+    cookiefile = _get_yt_cookiefile()
     last_err = None
 
     try:
@@ -897,12 +926,16 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | No
         "quiet": True,
         "no_warnings": True,
         "extract_flat": False,
+        "js_runtimes": {"node": {}},
+        "remote_components": ["ejs:github"],
     }
+    if cookiefile:
+        base_opts["cookiefile"] = cookiefile
     proxy = os.getenv("YT_PROXY", "").strip()
     if proxy:
         base_opts["proxy"] = proxy
 
-    # إذا كان رابطاً من غير يوتيوب (مثل SoundCloud أو رابط صوتي مباشر): شغّله مباشرة عبر yt-dlp
+    # 1) إذا كان رابطاً من غير يوتيوب (مثل SoundCloud أو رابط صوتي مباشر): شغّله مباشرة
     if is_url and not is_yt_url:
         if yt_dlp is None:
             return None, None, "مكتبة yt-dlp غير مثبتة"
@@ -917,20 +950,25 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | No
             return None, None, f"تعذّر تشغيل الرابط: {e}"
         return None, None, "تعذّر استخراج الصوت من هذا الرابط"
 
-    # 1) المحرك الأول: pytubefix (يولّد PO Token تلقائياً بـ Node.js بدون كوكيز)
-    stream_url, title, err = _extract_via_pytubefix(query)
-    if stream_url:
-        print(f"[موسيقى] تم الجلب عبر pytubefix: {title}")
-        return stream_url, title or query, None
-    if err:
-        last_err = err
-        print(f"[موسيقى] pytubefix فشل: {err[:120]}")
+    # 2) للبحث بالاسم بدون كوكيز: نبدأ بـ SoundCloud أولاً (سريع وبلا حظر على Railway)
+    if not is_url and not cookiefile and yt_dlp is not None:
+        cleaned = _clean_music_query(query)
+        try:
+            with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
+                info = ydl.extract_info(f"scsearch1:{cleaned}", download=False)
+                stream_url, title = _pick_stream_url(info)
+                if stream_url:
+                    print(f"[موسيقى] تم الجلب عبر SoundCloud ({cleaned}): {title}")
+                    return stream_url, title or cleaned, None
+        except Exception as e:
+            print(f"[موسيقى] SoundCloud لم يجد نتيجة لـ ({cleaned}): {str(e)[:80]}")
 
-    # 2) المحرك الثاني: yt-dlp المباشر على نفس رابط/بحث يوتيوب
+    # 3) محاولة يوتيوب عبر yt-dlp (ممتاز مع cookiefile أو بروكسي)
     if yt_dlp is not None:
         yt_target = query if is_yt_url else f"ytsearch1:{query}"
         yt_opts = dict(base_opts)
-        yt_opts["extractor_args"] = {"youtube": {"player_client": ["mweb", "android_vr", "tv_embedded"]}}
+        if not cookiefile:
+            yt_opts["extractor_args"] = {"youtube": {"player_client": ["mweb", "android_vr", "tv_embedded"]}}
         try:
             with yt_dlp.YoutubeDL(yt_opts) as ydl:
                 info = ydl.extract_info(yt_target, download=False)
@@ -942,50 +980,45 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, str | No
             last_err = str(e)
             print(f"[موسيقى] yt-dlp يوتيوب فشل: {last_err[:120]}")
 
-        # 3) المحرك الثالث: SoundCloud بدون كوكيز
-        if is_yt_url:
-            # للروابط: نبحث فقط عن نفس العنوان بالضبط ونتحقق من تطابقه حتى ما يشغّل أغنية مختلفة!
-            yt_title = _oembed_youtube_title(query)
-            if yt_title:
-                cleaned = _clean_music_query(yt_title)
-                try:
-                    with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
-                        info = ydl.extract_info(f"scsearch3:{cleaned}", download=False)
-                        entries = (info or {}).get("entries") or []
-                        best_entry = None
-                        best_score = 0.0
-                        for ent in entries:
-                            if not ent:
-                                continue
-                            sc = _title_similarity(yt_title, ent.get("title") or "")
-                            if sc > best_score:
-                                best_score = sc
-                                best_entry = ent
-                        if best_entry and best_score >= 0.55:
-                            s_url, s_title = _pick_stream_url(best_entry)
-                            if s_url:
-                                print(f"[موسيقى] تطابق SoundCloud ({best_score:.0%}): {s_title}")
-                                return s_url, s_title or yt_title, None
-                except Exception as e:
-                    last_err = str(e)
-            return None, None, (
-                "يوتيوب حظر تشغيل هذا الرابط المباشر على السيرفر وما لگيت نفس الأغنية بالضبط على SoundCloud "
-                "— جرّب رابط SoundCloud أو اكتب اسم الأغنية مباشرة."
-            )
-        else:
-            # للبحث بالاسم: نبحث بـ SoundCloud بالعنوان الكامل أولاً
-            cleaned = _clean_music_query(query)
+    # 4) محاولة يوتيوب عبر pytubefix (PO Token)
+    stream_url, title, err = _extract_via_pytubefix(query)
+    if stream_url:
+        print(f"[موسيقى] تم الجلب عبر pytubefix: {title}")
+        return stream_url, title or query, None
+    if err:
+        last_err = err
+        print(f"[موسيقى] pytubefix فشل: {err[:120]}")
+
+    # 5) إذا كان رابط يوتيوب وانحظر على السيرفر: نبحث عن نفس العنوان بالضبط في SoundCloud فقط
+    if is_yt_url and yt_dlp is not None:
+        yt_title = _oembed_youtube_title(query)
+        if yt_title:
+            cleaned = _clean_music_query(yt_title)
             try:
                 with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
-                    info = ydl.extract_info(f"scsearch1:{cleaned}", download=False)
-                    stream_url, title = _pick_stream_url(info)
-                    if stream_url:
-                        print(f"[موسيقى] تم الجلب عبر SoundCloud ({cleaned}): {title}")
-                        return stream_url, title or cleaned, None
+                    info = ydl.extract_info(f"scsearch3:{cleaned}", download=False)
+                    entries = (info or {}).get("entries") or []
+                    best_entry = None
+                    best_score = 0.0
+                    for ent in entries:
+                        if not ent:
+                            continue
+                        sc = _title_similarity(yt_title, ent.get("title") or "")
+                        if sc > best_score:
+                            best_score = sc
+                            best_entry = ent
+                    if best_entry and best_score >= 0.55:
+                        s_url, s_title = _pick_stream_url(best_entry)
+                        if s_url:
+                            print(f"[موسيقى] تطابق SoundCloud ({best_score:.0%}): {s_title}")
+                            return s_url, s_title or yt_title, None
             except Exception as e:
                 last_err = str(e)
 
-    return None, None, last_err or "لم يتم العثور على الأغنية"
+    return None, None, (
+        "يوتيوب حظر هذا السيرفر (حماية البوتات) وما لگيت نفس الأغنية على SoundCloud — "
+        "جرّب تكتب اسم أغنية معروفة أو رابط SoundCloud (أو أضف YOUTUBE_COOKIES بإعدادات Railway لفتح كل روابط يوتيوب)."
+    )
 
 
 class GeminiSink(voice_recv.AudioSink):
