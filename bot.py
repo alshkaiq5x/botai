@@ -573,14 +573,37 @@ COMBOS = [(v, m) for v in API_VERSIONS for m in MODELS]
 STATS = {"mic_packets": 0, "gemini_audio": 0}
 BOT_START_TIME = time.monotonic()
 
+IMAGE_CLIENT = genai.Client(api_key=GEMINI_KEY)
 _IMG_CANDIDATES = [
     os.getenv("GEMINI_IMAGE_MODEL", "").strip(),
+    "gemini-2.5-flash-image",
     "gemini-3-pro-image-preview",
     "gemini-3.1-flash-image-preview",
-    "gemini-2.5-flash-image",
     "gemini-2.5-flash-image-preview",
 ]
 IMAGE_GEN_MODELS = list(dict.fromkeys(m for m in _IMG_CANDIDATES if m))
+_DISCOVERED_IMG_MODELS: list[str] | None = None
+
+
+def _discover_gemini_image_models() -> list[str]:
+    """اكتشاف كل نماذج توليد الصور المتاحة فعلياً على مفتاح GEMINI_API_KEY تلقائياً."""
+    global _DISCOVERED_IMG_MODELS
+    if _DISCOVERED_IMG_MODELS is not None:
+        return _DISCOVERED_IMG_MODELS
+    found = list(IMAGE_GEN_MODELS)
+    try:
+        for m in IMAGE_CLIENT.models.list():
+            mname = (getattr(m, "name", None) or "").replace("models/", "").strip()
+            if not mname:
+                continue
+            low = mname.lower()
+            if "image" in low and "imagen" not in low and mname not in found:
+                found.append(mname)
+    except Exception as e:
+        print("[صور-Gemini] list models err:", repr(e)[:120])
+    _DISCOVERED_IMG_MODELS = found
+    print(f"[صور-Gemini] النماذج المتاحة: {found}")
+    return found
 
 
 def _translate_to_en_fallback(text: str) -> str:
@@ -804,43 +827,54 @@ def _fetch_aihorde_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[
 
 
 async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
-    """إنشاء صورة عالية الدقة: Gemini Image -> HuggingFace FLUX (إذا توفر HF_TOKEN) -> Pollinations -> AI Horde المجاني."""
+    """توليد الصور أساساً عبر Gemini (gemini-2.5-flash-image / gemini-3-pro-image-preview) مع احتياط تلقائي."""
     ar = aspect_ratio if aspect_ratio in ("1:1", "16:9", "9:16", "4:3", "3:4") else "1:1"
-    client = CLIENTS[API_VERSIONS[0]]
-    enhanced = await _enhance_image_prompt(prompt, force_english=False)
-    ar_hint = {"16:9": "wide cinematic 16:9 aspect ratio", "9:16": "vertical 9:16 portrait aspect ratio"}.get(ar, "square 1:1 composition")
-    full_prompt = f"{enhanced}, {ar_hint}"
+    en_prompt = await _enhance_image_prompt(prompt, force_english=True)
+    gemini_prompt = f"{en_prompt}"
+    if any("\u0600" <= c <= "\u06FF" for c in prompt):
+        gemini_prompt = f"{en_prompt} (Original request: {prompt.strip()})"
     errors: list[str] = []
 
-    # 1) نماذج Gemini Developer API الأصلية للصور
-    for mdl in IMAGE_GEN_MODELS:
-        try:
-            resp = await client.aio.models.generate_content(
-                model=mdl,
-                contents=full_prompt,
-                config=types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]),
-            )
-            candidates = getattr(resp, "candidates", None) or []
-            for cand in candidates:
-                content = getattr(cand, "content", None)
-                parts = getattr(content, "parts", None) or []
-                for part in parts:
-                    inline = getattr(part, "inline_data", None)
-                    if inline and getattr(inline, "data", None):
-                        raw = inline.data
-                        if isinstance(raw, str):
-                            import base64
-                            raw = base64.b64decode(raw)
-                        if raw and len(raw) > 500:
-                            print(f"[صور-AI] تم الإنشاء بنجاح عبر {mdl} ({len(raw)} bytes)")
-                            return raw, mdl, None
-        except Exception as e:
-            err_short = str(e)[:90]
-            errors.append(f"{mdl}: {err_short}")
-            print(f"[صور-AI] {mdl} err:", repr(e)[:180])
+    # 1) نماذج Gemini الأصلية للصور باستخدام العميل الافتراضي الرسمي IMAGE_CLIENT + اكتشاف تلقائي
+    gemini_models = await asyncio.to_thread(_discover_gemini_image_models)
+    for mdl in gemini_models:
+        for mods in (["IMAGE"], ["TEXT", "IMAGE"]):
+            try:
+                cfg_kwargs: dict = {"response_modalities": mods}
+                if hasattr(types, "ImageConfig"):
+                    try:
+                        cfg_kwargs["image_config"] = types.ImageConfig(aspect_ratio=ar)
+                    except Exception:
+                        pass
+                resp = await IMAGE_CLIENT.aio.models.generate_content(
+                    model=mdl,
+                    contents=gemini_prompt,
+                    config=types.GenerateContentConfig(**cfg_kwargs),
+                )
+                candidates = getattr(resp, "candidates", None) or []
+                for cand in candidates:
+                    content = getattr(cand, "content", None)
+                    parts = getattr(content, "parts", None) or []
+                    for part in parts:
+                        inline = getattr(part, "inline_data", None)
+                        if inline and getattr(inline, "data", None):
+                            raw = inline.data
+                            if isinstance(raw, str):
+                                import base64
+                                raw = base64.b64decode(raw)
+                            if raw and len(raw) > 500:
+                                print(f"[صور-Gemini] تم الإنشاء بنجاح عبر {mdl} ({len(raw)} bytes)")
+                                return raw, f"Gemini ({mdl})", None
+                break
+            except Exception as e:
+                err_txt = str(e)
+                print(f"[صور-Gemini] {mdl} ({mods}) err:", err_txt[:220])
+                if "404" in err_txt or "NOT_FOUND" in err_txt or "429" in err_txt or "RESOURCE_EXHAUSTED" in err_txt or "PERMISSION_DENIED" in err_txt:
+                    errors.append(f"{mdl}: {err_txt[:90]}")
+                    break
+                errors.append(f"{mdl}: {err_txt[:90]}")
 
     # 2) Hugging Face FLUX.1-schnell (فائق الدقة والسرعة عند إضافة HF_TOKEN المجاني في Railway)
-    en_prompt = enhanced
     hf_bytes, hf_mdl, hf_err = await asyncio.to_thread(_fetch_hf_flux, en_prompt, ar)
     if hf_bytes:
         print(f"[صور-AI] تم الإنشاء بنجاح عبر {hf_mdl} ({len(hf_bytes)} bytes)")
@@ -864,7 +898,7 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
     if horde_err:
         errors.append(f"AIHorde: {horde_err[:80]}")
 
-    return None, None, " | ".join(errors[-2:])[:200] or "تعذّر إنشاء الصورة حالياً"
+    return None, None, " | ".join(errors[:2])[:220] or "تعذّر إنشاء الصورة حالياً"
 
 BOT_TOOLS = types.Tool(
     function_declarations=[
