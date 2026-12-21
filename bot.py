@@ -4426,9 +4426,9 @@ class VoiceSession:
 
 
 class Bot(discord.Client):
-    def __init__(self, privileged: bool = True):
+    def __init__(self):
         intents = discord.Intents.default()
-        if privileged:
+        if os.getenv("ENABLE_PRIVILEGED_INTENTS", "0").strip() == "1":
             intents.members = True
             intents.message_content = True
         super().__init__(intents=intents)
@@ -5454,9 +5454,4 @@ async def server_unified_cmd(
         pass
 
 
-try:
-    bot.run(TOKEN)
-except discord.errors.PrivilegedIntentsRequired:
-    print("[تحذير] Privileged Intents غير مفعّلة في Discord Developer Portal -> التشغيل بالصلاحيات الافتراضية")
-    bot._connection._intents = discord.Intents.default()
-    bot.run(TOKEN)
+bot.run(TOKEN)
