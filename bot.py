@@ -642,9 +642,12 @@ def _fetch_pollinations_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> t
     return None, None, last_err
 
 
-def _fetch_aihorde_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
-    """احتياط مجاني مفتوح (AI Horde — FLUX / SDXL) بدون مفاتيح ويعمل من سيرفرات Railway بدون حظر."""
+def _fetch_hf_flux(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
+    """إنشاء صور فائقة الدقة عبر Hugging Face (FLUX.1-schnell) عند توفر HF_TOKEN بإعدادات Railway."""
     import urllib.request
+    hf_token = os.getenv("HF_TOKEN", "").strip() or os.getenv("HUGGINGFACE_TOKEN", "").strip()
+    if not hf_token:
+        return None, None, None
     dims = {
         "1:1": (1024, 1024),
         "16:9": (1024, 576),
@@ -653,22 +656,70 @@ def _fetch_aihorde_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[
         "3:4": (768, 1024),
     }
     w, h = dims.get(aspect_ratio, (1024, 1024))
+    payload = json.dumps({"inputs": en_prompt[:500], "parameters": {"width": w, "height": h}}).encode("utf-8")
+    hdrs = {
+        "Authorization": f"Bearer {hf_token}",
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
+    }
+    models = [
+        ("https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell", "FLUX.1-schnell (HF)"),
+        ("https://router.huggingface.co/hf-inference/models/stabilityai/stable-diffusion-xl-base-1.0", "SDXL (HF)"),
+    ]
+    last_err = None
+    for url, label in models:
+        try:
+            req = urllib.request.Request(url, data=payload, headers=hdrs, method="POST")
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                data = resp.read()
+                if data and len(data) > 2000:
+                    return data, label, None
+        except Exception as e:
+            last_err = f"{label}: {e}"
+            print(f"[صور-AI] {last_err[:160]}")
+    return None, None, last_err
+
+
+def _fetch_aihorde_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
+    """احتياط مجاني مفتوح (AI Horde) بدون مفاتيح — يستخدم 512px للحساب المجاني لتفادي خطأ 403 Kudos."""
+    import urllib.request
     api_key = os.getenv("AIHORDE_API_KEY", "0000000000").strip() or "0000000000"
+    is_anon = api_key == "0000000000"
+    # AI Horde يمنع 1024x1024 للمفتاح المجاني 0000000000 ويعطي 403، بينما 512x512 يعمل مجاناً 100%
+    if is_anon:
+        dims = {
+            "1:1": (512, 512),
+            "16:9": (576, 384),
+            "9:16": (384, 576),
+            "4:3": (512, 384),
+            "3:4": (384, 512),
+        }
+        steps = 16
+    else:
+        dims = {
+            "1:1": (1024, 1024),
+            "16:9": (1024, 576),
+            "9:16": (576, 1024),
+            "4:3": (1024, 768),
+            "3:4": (768, 1024),
+        }
+        steps = 20
+    w, h = dims.get(aspect_ratio, (512, 512))
     headers = {
         "Content-Type": "application/json",
         "apikey": api_key,
-        "Client-Agent": "ALSHKA-AI-DiscordBot:1.0",
+        "Client-Agent": "ALSHKA-AI-DiscordBot:1.0:alshka",
+        "User-Agent": "Mozilla/5.0",
     }
     payload = json.dumps({
-        "prompt": en_prompt[:500],
+        "prompt": en_prompt[:450],
         "params": {
             "width": w,
             "height": h,
-            "steps": 20,
+            "steps": steps,
             "n": 1,
             "sampler_name": "k_euler",
         },
-        "models": ["FLUX.1-schnell", "AlbedoBase XL (SDXL)", "Juggernaut XL", "Deliberate"],
         "r2": True,
         "nsfw": False,
         "censor_nsfw": True,
@@ -680,16 +731,22 @@ def _fetch_aihorde_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[
         job_id = job.get("id")
         if not job_id:
             return None, None, f"AI Horde rejected: {job}"
-        deadline = time.monotonic() + 45.0
+        deadline = time.monotonic() + 50.0
         while time.monotonic() < deadline:
             time.sleep(2.5)
-            chk_req = urllib.request.Request(f"https://aihorde.net/api/v2/generate/check/{job_id}", headers={"Client-Agent": "ALSHKA-AI-DiscordBot:1.0"})
+            chk_req = urllib.request.Request(
+                f"https://aihorde.net/api/v2/generate/check/{job_id}",
+                headers={"Client-Agent": "ALSHKA-AI-DiscordBot:1.0:alshka", "User-Agent": "Mozilla/5.0"},
+            )
             with urllib.request.urlopen(chk_req, timeout=10) as resp:
                 st = json.loads(resp.read().decode("utf-8", errors="ignore"))
             if st.get("faulted"):
                 return None, None, "AI Horde job faulted"
             if st.get("done"):
-                res_req = urllib.request.Request(f"https://aihorde.net/api/v2/generate/status/{job_id}", headers={"Client-Agent": "ALSHKA-AI-DiscordBot:1.0"})
+                res_req = urllib.request.Request(
+                    f"https://aihorde.net/api/v2/generate/status/{job_id}",
+                    headers={"Client-Agent": "ALSHKA-AI-DiscordBot:1.0:alshka", "User-Agent": "Mozilla/5.0"},
+                )
                 with urllib.request.urlopen(res_req, timeout=15) as resp:
                     res = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 gens = res.get("generations") or []
@@ -712,7 +769,7 @@ def _fetch_aihorde_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[
 
 
 async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
-    """إنشاء صورة عالية الدقة بأفضل نموذج Gemini Developer API مع احتياط Pollinations Flux و AI Horde."""
+    """إنشاء صورة عالية الدقة: Gemini Image -> HuggingFace FLUX (إذا توفر HF_TOKEN) -> Pollinations -> AI Horde المجاني."""
     ar = aspect_ratio if aspect_ratio in ("1:1", "16:9", "9:16", "4:3", "3:4") else "1:1"
     client = CLIENTS[API_VERSIONS[0]]
     enhanced = await _enhance_image_prompt(prompt, force_english=False)
@@ -747,8 +804,17 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
             errors.append(f"{mdl}: {err_short}")
             print(f"[صور-AI] {mdl} err:", repr(e)[:180])
 
-    # 2) احتياط Pollinations (Flux / Turbo) بالرابط الجديد gen.pollinations.ai
     en_prompt = await _enhance_image_prompt(prompt, force_english=True)
+
+    # 2) Hugging Face FLUX.1-schnell (فائق الدقة والسرعة عند إضافة HF_TOKEN المجاني في Railway)
+    hf_bytes, hf_mdl, hf_err = await asyncio.to_thread(_fetch_hf_flux, en_prompt, ar)
+    if hf_bytes:
+        print(f"[صور-AI] تم الإنشاء بنجاح عبر {hf_mdl} ({len(hf_bytes)} bytes)")
+        return hf_bytes, hf_mdl, None
+    if hf_err:
+        errors.append(hf_err[:90])
+
+    # 3) احتياط Pollinations (Flux / Turbo)
     pol_bytes, pol_mdl, pol_err = await asyncio.to_thread(_fetch_pollinations_fallback, en_prompt, ar)
     if pol_bytes:
         print(f"[صور-AI] تم الإنشاء بنجاح عبر {pol_mdl} ({len(pol_bytes)} bytes)")
@@ -756,7 +822,7 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
     if pol_err:
         errors.append(pol_err[:90])
 
-    # 3) احتياط AI Horde (FLUX.1-schnell / SDXL — يعمل من سيرفرات Railway مجاناً وبدون حظر)
+    # 4) احتياط AI Horde المجاني (512px بدون أي مفتاح أو Kudos)
     horde_bytes, horde_mdl, horde_err = await asyncio.to_thread(_fetch_aihorde_fallback, en_prompt, ar)
     if horde_bytes:
         print(f"[صور-AI] تم الإنشاء بنجاح عبر AI Horde ({horde_mdl}, {len(horde_bytes)} bytes)")
