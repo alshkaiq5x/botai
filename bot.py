@@ -1,4 +1,5 @@
 import os
+import io
 import json
 import time
 import asyncio
@@ -456,6 +457,7 @@ def build_system_prompt(
         "12) control_music: للتحكم الكامل بالأغاني والقائمة والراديو (pause مؤقت، resume استئناف، skip تخطي للتالية، loop_on/loop_off/toggle_loop تكرار الأغنية، autoplay_on/autoplay_off/toggle_autoplay تشغيل تلقائي ذكي لأغاني مشابهة بعد الانتهاء، show_queue عرض القائمة، clear_queue مسح القائمة، volume_up/volume_down/set_volume). "
         "13) set_translator: لتشغيل أو إيقاف وضع المترجم الفوري بالروم لأي لغة (مثلاً: ترجم كلامي للإنجليزي/تركي/فرنسي/عربي، أو طفي المترجم). "
         "14) moderate_member: لإدارة أعضاء الروم الصوتي للمطور والمشرفين فقط (mute كتم شخص، unmute فك الكتم، disconnect طرد شخص من الروم الصوتي). "
+        "15) generate_image: لإنشاء ورسم صور احترافية بالذكاء الاصطناعي فوراً بأفضل نموذج (عندما يطلب المستخدم: ارسملي، سويلي صورة، اصنع صورة، صمملي لوجو/خلفية...). "
         "مهم جداً — التعرّف الذكي على المتحدثين والأصوات: "
         "قبل كل جملة تسمعها بالروم راح توصلك ملاحظة بصيغة [المتحدث الآن: الاسم | الصفة | نبرة الصوت | الذاكرة]. "
         "هذا هو الشخص الحقيقي اللي دا يحجي وياك الآن! "
@@ -571,6 +573,94 @@ CLIENTS = {
 COMBOS = [(v, m) for v in API_VERSIONS for m in MODELS]
 STATS = {"mic_packets": 0, "gemini_audio": 0}
 BOT_START_TIME = time.monotonic()
+
+_IMG_CANDIDATES = [
+    os.getenv("GEMINI_IMAGE_MODEL", "").strip(),
+    "gemini-3-pro-image-preview",
+    "gemini-2.5-flash-image",
+    "gemini-2.5-flash-image-preview",
+]
+IMAGE_GEN_MODELS = list(dict.fromkeys(m for m in _IMG_CANDIDATES if m))
+IMAGEN_FALLBACK_MODELS = ("imagen-4.0-generate-001", "imagen-3.0-generate-002")
+
+
+async def _enhance_image_prompt(prompt: str, force_english: bool = False) -> str:
+    """تحسين وصف الصورة بالذكاء الاصطناعي لنتائج فائقة الجودة."""
+    client = CLIENTS[API_VERSIONS[0]]
+    lang_rule = "Write the enhanced prompt strictly in vivid, detailed English." if force_english else "Write a vivid, high-detail English image generation prompt preserving any Arabic text requested in quotes."
+    sys_q = (
+        f"Convert this user request into a single stunning, detailed AI image generation prompt (lighting, composition, ultra-detailed, high quality). "
+        f"{lang_rule} Return ONLY the prompt text without quotes or explanations.\nRequest: {prompt}"
+    )
+    for mdl in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        try:
+            resp = await client.aio.models.generate_content(model=mdl, contents=sys_q)
+            txt = (getattr(resp, "text", None) or "").strip()
+            if txt and len(txt) >= 5:
+                return txt[:900]
+        except Exception:
+            continue
+    return prompt
+
+
+async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
+    """إنشاء صورة عالية الدقة بأفضل نموذج Gemini Image (Nano Banana Pro / Nano Banana) مع احتياط Imagen 4/3."""
+    ar = aspect_ratio if aspect_ratio in ("1:1", "16:9", "9:16", "4:3", "3:4") else "1:1"
+    client = CLIENTS[API_VERSIONS[0]]
+    enhanced = await _enhance_image_prompt(prompt, force_english=False)
+    last_err = "تعذّر إنشاء الصورة حالياً"
+
+    # 1) نماذج Gemini الأصلية للصور (الأفضل والأدق)
+    for mdl in IMAGE_GEN_MODELS:
+        try:
+            cfg_args: dict = {"response_modalities": ["IMAGE"]}
+            if hasattr(types, "ImageConfig"):
+                try:
+                    cfg_args["image_config"] = types.ImageConfig(aspect_ratio=ar)
+                except Exception:
+                    pass
+            resp = await client.aio.models.generate_content(
+                model=mdl,
+                contents=enhanced,
+                config=types.GenerateContentConfig(**cfg_args),
+            )
+            candidates = getattr(resp, "candidates", None) or []
+            for cand in candidates:
+                content = getattr(cand, "content", None)
+                parts = getattr(content, "parts", None) or []
+                for part in parts:
+                    inline = getattr(part, "inline_data", None)
+                    if inline and getattr(inline, "data", None):
+                        raw = inline.data
+                        if isinstance(raw, str):
+                            import base64
+                            raw = base64.b64decode(raw)
+                        if raw and len(raw) > 500:
+                            print(f"[صور-AI] تم الإنشاء بنجاح عبر {mdl} ({len(raw)} bytes)")
+                            return raw, mdl, None
+        except Exception as e:
+            last_err = str(e)
+            print(f"[صور-AI] {mdl} err:", repr(e)[:150])
+
+    # 2) احتياط Imagen 4 / Imagen 3
+    en_prompt = await _enhance_image_prompt(prompt, force_english=True)
+    for mdl in IMAGEN_FALLBACK_MODELS:
+        try:
+            resp = await client.aio.models.generate_images(
+                model=mdl,
+                prompt=en_prompt,
+                config=types.GenerateImagesConfig(number_of_images=1, aspect_ratio=ar),
+            )
+            imgs = getattr(resp, "generated_images", None) or []
+            if imgs and getattr(imgs[0], "image", None) and getattr(imgs[0].image, "image_bytes", None):
+                raw = imgs[0].image.image_bytes
+                print(f"[صور-AI] تم الإنشاء بنجاح عبر {mdl} ({len(raw)} bytes)")
+                return raw, mdl, None
+        except Exception as e:
+            last_err = str(e)
+            print(f"[صور-AI] {mdl} err:", repr(e)[:150])
+
+    return None, None, last_err[:200]
 
 BOT_TOOLS = types.Tool(
     function_declarations=[
@@ -782,6 +872,21 @@ BOT_TOOLS = types.Tool(
                     "member_name": types.Schema(type=types.Type.STRING, description="اسم الشخص المطلوب تطبيق الإجراء عليه بالروم"),
                 },
                 required=["action", "member_name"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="generate_image",
+            description=(
+                "إنشاء ورسم صورة احترافية عالية الدقة بالذكاء الاصطناعي بأفضل نموذج وعرضها مباشرة بالروم. "
+                "استدعِ هذه الأداة عندما يطلب المستخدم رسم أو إنشاء أو تصميم صورة أو لوجو أو خلفية."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "prompt": types.Schema(type=types.Type.STRING, description="وصف تفصيلي للصورة المطلوب إنشاؤها"),
+                    "aspect_ratio": types.Schema(type=types.Type.STRING, description="أبعاد الصورة اختياري: 1:1 أو 16:9 أو 9:16"),
+                },
+                required=["prompt"],
             ),
         ),
     ],
@@ -1472,6 +1577,7 @@ class VoiceSession:
         self.panel_message: discord.Message | None = None
         self.panel_view: "ControlPanelView | None" = None
         self.last_status_msg: str = "🟢 جاهز للاستماع..."
+        self.last_image_url: str | None = None
         self._panel_lock = asyncio.Lock()
         self._last_ai_speaker_uid: int | None = None
         self._last_ai_speaker_at: float = 0.0
@@ -1619,6 +1725,40 @@ class VoiceSession:
         if updates:
             print(f"[إعدادات السيرفر {self.guild_id}] تم الحفظ والتطبيق: {updates}")
         return {"updated": updates, "denied": denied, "current_settings": saved}
+
+    async def show_generated_image(self, img_bytes: bytes, prompt: str, model_used: str) -> bool:
+        """عرض الصورة المولّدة داخل نفس رسالة اللوحة الواحدة بالروم (بدون إرسال رسائل إضافية)."""
+        fname = "alshka_ai_image.png"
+        if self.panel_message and self.panel_view:
+            async with self._panel_lock:
+                try:
+                    self.last_status_msg = f"🎨 **صورة AI** (`{model_used}`): {prompt[:120]}"
+                    self.panel_view._sync_labels()
+                    emb = self.panel_view.build_embed()
+                    emb.set_image(url=f"attachment://{fname}")
+                    f = discord.File(io.BytesIO(img_bytes), filename=fname)
+                    edited = await self.panel_message.edit(embed=emb, view=self.panel_view, attachments=[f])
+                    if edited and edited.attachments:
+                        self.last_image_url = edited.attachments[0].url
+                    return True
+                except Exception as e:
+                    print("[صور-AI] panel attach err:", repr(e))
+        targets = [getattr(self.vc, "channel", None), self.text_channel]
+        for ch in targets:
+            if ch is not None and hasattr(ch, "send"):
+                try:
+                    emb = discord.Embed(
+                        title="🎨 صورة بالذكاء الاصطناعي",
+                        description=f"> {prompt[:300]}",
+                        color=discord.Color.from_rgb(88, 101, 242),
+                    )
+                    emb.set_image(url=f"attachment://{fname}")
+                    emb.set_footer(text=f"ALSHKA AI • {model_used}")
+                    await ch.send(embed=emb, file=discord.File(io.BytesIO(img_bytes), filename=fname))
+                    return True
+                except Exception:
+                    continue
+        return False
 
     async def _send_text_chat(self, text: str) -> bool:
         # تعديل نفس الرسالة الواحدة بالروم بدل إرسال رسائل متكررة
@@ -2686,6 +2826,26 @@ class VoiceSession:
             except Exception as e:
                 return {"status": "error", "reason": repr(e)}
 
+        if name == "generate_image":
+            prompt = str(args.get("prompt", "")).strip()
+            ar = str(args.get("aspect_ratio", "1:1")).strip() or "1:1"
+            if not prompt:
+                return {"status": "error", "reason": "وصف الصورة فارغ"}
+            self._tool_updated_status = True
+            if self.beeps_enabled:
+                self._play_audio(CMD_BEEP)
+            self.set_status(f"🎨 جاري إنشاء الصورة بالذكاء الاصطناعي: {prompt[:70]}...")
+            img_bytes, mdl_used, err = await _generate_ai_image(prompt, aspect_ratio=ar)
+            if not img_bytes:
+                self.set_status(f"❌ تعذّر إنشاء الصورة: {(err or '')[:100]}")
+                return {"status": "error", "reason": err or "فشل إنشاء الصورة"}
+            await self.show_generated_image(img_bytes, prompt, mdl_used or "Gemini Image")
+            return {
+                "status": "ok",
+                "model": mdl_used,
+                "instruction": "گول بجملة عراقية قصيرة جداً إنك صممت الصورة وعرضتها بالروم.",
+            }
+
         return {"status": "unknown_tool"}
 
     async def _auto_extract_memory_ai(self, guild_id: int, uid: int | None, speaker_name: str, user_text: str):
@@ -3033,6 +3193,8 @@ class ControlPanelView(discord.ui.View):
         emb.add_field(name="🎵 المشغّل الموسيقي", value="\n".join(music_lines), inline=False)
         emb.add_field(name="⚙️ الإعدادات", value=settings_block, inline=False)
         emb.add_field(name="💬 آخر تحديث", value=status_block, inline=False)
+        if sess and sess.last_image_url:
+            emb.set_image(url=sess.last_image_url)
         emb.set_footer(text="ALSHKA AI • رسالة حيّة تتحدّث تلقائياً", icon_url=icon_url)
         return emb
 
@@ -3481,6 +3643,38 @@ async def bot_stats(interaction: discord.Interaction):
         emb.add_field(name="🔊 الجلسات النشطة حالياً", value="\n".join(active_lines), inline=False)
     emb.set_footer(text="ALSHKA AI • Developer Dashboard", icon_url=icon_url)
     await interaction.response.send_message(embed=emb, ephemeral=True)
+
+
+@bot.tree.command(name="imagine", description="إنشاء صورة احترافية بالذكاء الاصطناعي بأفضل نموذج")
+@app_commands.guild_only()
+@app_commands.describe(prompt="اكتب وصف الصورة (بالعربي أو الإنجليزي)", aspect="أبعاد الصورة")
+@app_commands.choices(
+    aspect=[
+        app_commands.Choice(name="مربع (1:1)", value="1:1"),
+        app_commands.Choice(name="عريض / خلفية (16:9)", value="16:9"),
+        app_commands.Choice(name="طولي / ستوري (9:16)", value="9:16"),
+    ]
+)
+async def imagine_cmd(
+    interaction: discord.Interaction,
+    prompt: str,
+    aspect: app_commands.Choice[str] | None = None,
+):
+    ar = aspect.value if aspect else "1:1"
+    await interaction.response.defer()
+    img_bytes, mdl_used, err = await _generate_ai_image(prompt.strip(), aspect_ratio=ar)
+    if not img_bytes:
+        return await interaction.followup.send(f"❌ ما گدرت أنشئ الصورة حالياً: `{err}`", ephemeral=True)
+    fname = "alshka_ai_image.png"
+    emb = discord.Embed(
+        title="🎨 صورة بالذكاء الاصطناعي",
+        description=f"> {prompt[:350]}",
+        color=discord.Color.from_rgb(88, 101, 242),
+    )
+    emb.set_image(url=f"attachment://{fname}")
+    icon_url = bot.user.display_avatar.url if bot.user else None
+    emb.set_footer(text=f"ALSHKA AI • {mdl_used} • {ar}", icon_url=icon_url)
+    await interaction.followup.send(embed=emb, file=discord.File(io.BytesIO(img_bytes), filename=fname))
 
 
 bot.run(TOKEN)
