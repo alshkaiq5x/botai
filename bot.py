@@ -1253,6 +1253,9 @@ class VoiceSession:
         self.allow_music_reply: bool = False
         self.is_fetching_music: bool = False
         self._last_music_stopped_at: float = 0.0
+        self.panel_message: discord.Message | None = None
+        self.panel_view: "ControlPanelView | None" = None
+        self._panel_lock = asyncio.Lock()
         self._last_ai_speaker_uid: int | None = None
         self._last_ai_speaker_at: float = 0.0
         self.pending_audio: list[bytes] = []
@@ -1380,6 +1383,7 @@ class VoiceSession:
             sess.wake_mode = bool(saved.get("wake_mode", bool(WAKE_WORD)))
             if need_reconnect:
                 sess.reconnect_requested = True
+            sess.schedule_panel_refresh()
         if updates:
             print(f"[إعدادات البوت] تم الحفظ والتطبيق على كامل البوت: {updates}")
         return {"updated": updates, "denied": denied, "current_settings": saved}
@@ -1511,6 +1515,35 @@ class VoiceSession:
             return self.turn_woke
         return True
 
+    def schedule_panel_refresh(self):
+        if not self.panel_message or not self.panel_view:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self.refresh_panel())
+        except Exception:
+            pass
+
+    async def refresh_panel(self, closed: bool = False):
+        if not self.panel_message or not self.panel_view:
+            return
+        async with self._panel_lock:
+            try:
+                if closed:
+                    emb = discord.Embed(
+                        title=f"🔴 {self.wake_word} — تم الخروج من الروم",
+                        description="انتهت الجلسة الصوتية. استخدم `/join` لفتح لوحة تحكم جديدة.",
+                        color=discord.Color.red(),
+                    )
+                    await self.panel_message.edit(embed=emb, view=None)
+                    self.panel_message = None
+                    self.panel_view = None
+                else:
+                    self.panel_view._sync_labels()
+                    await self.panel_message.edit(embed=self.panel_view.build_embed(), view=self.panel_view)
+            except Exception as e:
+                print("panel refresh err:", repr(e))
+
     async def play_youtube_query(self, query: str) -> tuple[bool, str]:
         # نغمة تنفيذ الأمر فوراً قبل جلب الأغنية حتى يعرف المستخدم إنه استجاب
         if self.beeps_enabled:
@@ -1536,6 +1569,7 @@ class VoiceSession:
             if not self.vc.is_playing() and self._ensure_dave_ready():
                 self.vc.play(self.player)
             print(f"[يوتيوب] جاري تشغيل: {title}")
+            self.schedule_panel_refresh()
             return True, title or query
         except Exception as e:
             print(f"[يوتيوب] خطأ تشغيل: {e!r}")
@@ -1551,6 +1585,7 @@ class VoiceSession:
             if self.beeps_enabled:
                 self._play_audio(CLOSE_BEEP)
             print("[يوتيوب] تم إيقاف الأغنية")
+            self.schedule_panel_refresh()
         return was_playing
 
     def _flush_pending(self):
@@ -1696,6 +1731,7 @@ class VoiceSession:
                 self._cancel_timers()
                 self.player.stop_music()
                 self.player.clear()
+                await self.refresh_panel(closed=True)
                 try:
                     if self.vc.is_connected():
                         await self.vc.disconnect()
@@ -1969,6 +2005,7 @@ class VoiceSession:
                             if self.beeps_enabled:
                                 self._play_audio(CMD_BEEP)
                             print(f"[موسيقى] {'إيقاف مؤقت' if pr == 'pause' else 'استئناف'}")
+                            self.schedule_panel_refresh()
                             self.recent_input_text = ""
                             continue
                         vol_cmd = _detect_volume_cmd(self.recent_input_text)
@@ -1981,6 +2018,7 @@ class VoiceSession:
                             if self.beeps_enabled:
                                 self._play_audio(CMD_BEEP)
                             print(f"[موسيقى] تم تعديل الصوت إلى {int(self.player.music_volume * 100)}%")
+                            self.schedule_panel_refresh()
                             self.recent_input_text = ""
                             continue
                         continue
@@ -2108,7 +2146,7 @@ class PlaySongModal(discord.ui.Modal, title="🎵 تشغيل أغنية من ي�
 
 
 class ControlPanelView(discord.ui.View):
-    """لوحة تحكم بأزرار تفاعلية (كيبورد أونلاين) داخل شات الروم الصوتي."""
+    """لوحة تحكم احترافية بأزرار مرتّبة تتحدث تلقائياً وفورياً مع كل تغيير."""
 
     def __init__(self, guild_id: int):
         super().__init__(timeout=None)
@@ -2124,13 +2162,17 @@ class ControlPanelView(discord.ui.View):
         only_owner = sess.only_owner if sess else bool(cfg.get("only_owner", True))
         wake_word = sess.wake_word if sess else str(cfg.get("wake_word", WAKE_WORD))
         wake_mode = sess.wake_mode if sess else bool(cfg.get("wake_mode", True))
-
-        self.btn_owner_mode.label = "👑 الرد: للمطور فقط" if only_owner else "👥 الرد: للكل"
-        self.btn_owner_mode.style = discord.ButtonStyle.danger if only_owner else discord.ButtonStyle.success
-        self.btn_voice_toggle.label = f"🔊 الصوت: {wake_word}"
-        self.btn_wake_toggle.label = "🎙️ النداء: بالاسم" if wake_mode else "🎙️ النداء: مفتوح"
+        playing = bool(sess and sess.player.is_playing_music())
         is_paused = bool(sess and sess.player.paused)
+
         self.btn_pause_yt.label = "▶️ كمل" if is_paused else "⏸️ مؤقت"
+        self.btn_pause_yt.disabled = not playing
+        self.btn_stop_yt.disabled = not playing
+
+        self.btn_owner_mode.label = "👑 الرد: المطور" if only_owner else "👥 الرد: الكل"
+        self.btn_owner_mode.style = discord.ButtonStyle.danger if only_owner else discord.ButtonStyle.success
+        self.btn_voice_toggle.label = f"🎭 {wake_word}"
+        self.btn_wake_toggle.label = "🎙️ النداء: بالاسم" if wake_mode else "🎙️ النداء: مفتوح"
 
     def build_embed(self) -> discord.Embed:
         cfg = load_bot_settings()
@@ -2140,21 +2182,34 @@ class ControlPanelView(discord.ui.View):
         voice = sess.voice_name if sess else str(cfg.get("voice", VOICE))
         wake_mode = sess.wake_mode if sess else bool(cfg.get("wake_mode", True))
         vol_pct = int((sess.player.music_volume if sess else 0.60) * 100)
+        filled = max(0, min(10, round(vol_pct / 15)))
+        vol_bar = "▰" * filled + "▱" * (10 - filled)
+
+        ch_name = getattr(getattr(sess, "vc", None), "channel", None)
+        ch_label = ch_name.name if ch_name else "الروم الصوتي"
+
         if sess and sess.player.is_playing_music():
-            state_ic = "⏸️ متوقفة مؤقتاً" if sess.player.paused else "▶️ شغّالة"
-            now_playing = f"{state_ic}: {sess.player.yt_title}"
+            if sess.player.paused:
+                color = discord.Color.gold()
+                music_line = f"⏸️ **متوقفة مؤقتاً**\n`{sess.player.yt_title[:80]}`"
+            else:
+                color = discord.Color.green()
+                music_line = f"▶️ **قيد التشغيل الآن**\n`{sess.player.yt_title[:80]}`"
         else:
-            now_playing = "لا يوجد"
+            color = discord.Color.blurple()
+            music_line = "⏹️ لا توجد أغنية مشغّلة حالياً"
+
         emb = discord.Embed(
             title=f"🎛️ لوحة تحكم {wake_word}",
-            description="تحكّم بالبوت والأغاني والصوت مباشرة من الأزرار (فقط للمطور أو اللي صعّد البوت).",
-            color=discord.Color.blurple(),
+            description=f"🟢 متصل في روم **{ch_label}**",
+            color=color,
         )
-        emb.add_field(name="الاسم / الصوت", value=f"{wake_word} ({voice})", inline=True)
-        emb.add_field(name="وضع الرد", value="👑 المطور فقط" if only_owner else "👥 الكل", inline=True)
-        emb.add_field(name="نظام النداء", value="بالاسم فقط" if wake_mode else "مفتوح", inline=True)
-        emb.add_field(name="🔊 مستوى صوت الأغاني", value=f"{vol_pct}%", inline=True)
-        emb.add_field(name="🎵 يوتيوب حالياً", value=now_playing, inline=False)
+        emb.add_field(name="🎵 المشغّل الموسيقي", value=music_line, inline=False)
+        emb.add_field(name="🔊 مستوى الصوت", value=f"`{vol_bar}` **{vol_pct}%**", inline=True)
+        emb.add_field(name="🎭 الشخصية / الصوت", value=f"**{wake_word}** (`{voice}`)", inline=True)
+        emb.add_field(name="👥 وضع الرد", value="👑 المطور فقط" if only_owner else "👥 الجميع", inline=True)
+        emb.add_field(name="🎙️ نظام النداء", value="🔒 بالاسم فقط" if wake_mode else "🔓 مفتوح", inline=True)
+        emb.set_footer(text="🔒 التحكم بالأزرار للمطور أو الشخص اللي صعّد البوت فقط • تتحدث تلقائياً")
         return emb
 
     async def _check_auth(self, interaction: discord.Interaction) -> VoiceSession | None:
@@ -2167,44 +2222,15 @@ class ControlPanelView(discord.ui.View):
             return None
         return sess
 
-    @discord.ui.button(label="👥 الرد: للكل", style=discord.ButtonStyle.success, row=0)
-    async def btn_owner_mode(self, interaction: discord.Interaction, button: discord.ui.Button):
-        sess = await self._check_auth(interaction)
-        if not sess:
-            return
-        new_val = not sess.only_owner
-        sess.apply_settings_update({"only_owner": new_val}, bypass_auth=True)
-        self._sync_labels()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    @discord.ui.button(label="🔊 الصوت: علشكا", style=discord.ButtonStyle.primary, row=0)
-    async def btn_voice_toggle(self, interaction: discord.Interaction, button: discord.ui.Button):
-        sess = await self._check_auth(interaction)
-        if not sess:
-            return
-        is_female = _norm_ar(sess.wake_word) == "اليكسا"
-        target_voice = "رجالي" if is_female else "بنت"
-        sess.apply_settings_update({"voice": target_voice}, bypass_auth=True)
-        self._sync_labels()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    @discord.ui.button(label="🎙️ النداء: بالاسم", style=discord.ButtonStyle.secondary, row=0)
-    async def btn_wake_toggle(self, interaction: discord.Interaction, button: discord.ui.Button):
-        sess = await self._check_auth(interaction)
-        if not sess:
-            return
-        sess.apply_settings_update({"wake_mode": not sess.wake_mode}, bypass_auth=True)
-        self._sync_labels()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    @discord.ui.button(label="🎵 شغّل أغنية", style=discord.ButtonStyle.primary, row=1)
+    # ── الصف الأول: التحكم الكامل بالأغاني والصوت ──
+    @discord.ui.button(label="🎵 شغّل أغنية", style=discord.ButtonStyle.success, row=0)
     async def btn_play_yt(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
             return
         await interaction.response.send_modal(PlaySongModal(self.guild_id))
 
-    @discord.ui.button(label="⏸️ مؤقت", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="⏸️ مؤقت", style=discord.ButtonStyle.primary, row=0)
     async def btn_pause_yt(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
@@ -2217,7 +2243,7 @@ class ControlPanelView(discord.ui.View):
         self._sync_labels()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="⏹️ وقف", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="⏹️ إيقاف", style=discord.ButtonStyle.danger, row=0)
     async def btn_stop_yt(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
@@ -2228,7 +2254,7 @@ class ControlPanelView(discord.ui.View):
         if not stopped:
             await interaction.followup.send("ماكو أغنية تشتغل حالياً.", ephemeral=True)
 
-    @discord.ui.button(label="🔉 -20%", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="🔉 خفض", style=discord.ButtonStyle.secondary, row=0)
     async def btn_vol_down(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
@@ -2239,7 +2265,7 @@ class ControlPanelView(discord.ui.View):
         self._sync_labels()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="🔊 +20%", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="🔊 رفع", style=discord.ButtonStyle.secondary, row=0)
     async def btn_vol_up(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
@@ -2250,6 +2276,37 @@ class ControlPanelView(discord.ui.View):
         self._sync_labels()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
+    # ── الصف الثاني: إعدادات البوت والشخصية ──
+    @discord.ui.button(label="👑 الرد: المطور", style=discord.ButtonStyle.danger, row=1)
+    async def btn_owner_mode(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        sess.apply_settings_update({"only_owner": not sess.only_owner}, bypass_auth=True)
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="🎭 علشكا", style=discord.ButtonStyle.primary, row=1)
+    async def btn_voice_toggle(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        is_female = _norm_ar(sess.wake_word) == "اليكسا"
+        target_voice = "رجالي" if is_female else "بنت"
+        sess.apply_settings_update({"voice": target_voice}, bypass_auth=True)
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="🎙️ النداء: بالاسم", style=discord.ButtonStyle.secondary, row=1)
+    async def btn_wake_toggle(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        sess.apply_settings_update({"wake_mode": not sess.wake_mode}, bypass_auth=True)
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    # ── الصف الثالث: تحكم الجلسة ──
     @discord.ui.button(label="🔇 اسكت", style=discord.ButtonStyle.secondary, row=2)
     async def btn_quiet(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
@@ -2258,7 +2315,7 @@ class ControlPanelView(discord.ui.View):
         sess.request_close_convo("panel")
         await interaction.response.send_message("🔇 تم إغلاق المحادثة والرجوع لوضع الانتظار.", ephemeral=True)
 
-    @discord.ui.button(label="🚪 خروج", style=discord.ButtonStyle.danger, row=2)
+    @discord.ui.button(label="🚪 خروج من الروم", style=discord.ButtonStyle.danger, row=2)
     async def btn_leave(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
@@ -2282,27 +2339,21 @@ async def join(interaction: discord.Interaction):
     bot.sessions[interaction.guild.id] = asyncio.create_task(session.run())
     view = ControlPanelView(interaction.guild.id)
     emb = view.build_embed()
-    # إرسال لوحة التحكم (الكيبورد الأونلاين) داخل شات الروم الصوتي مباشرة
-    sent_in_vc = False
+    # تفتح لوحة التحكم تلقائياً فقط عند تشغيل البوت بالروم وتُحفظ للتحديث الفوري
+    panel_msg = None
     try:
         if hasattr(vch, "send"):
-            await vch.send(embed=emb, view=view)
-            sent_in_vc = True
+            panel_msg = await vch.send(embed=emb, view=view)
     except Exception as e:
         print("panel send in vc err:", repr(e))
-    if sent_in_vc:
-        await interaction.followup.send(f"هلا! دخلت الروم **{vch.name}** وأرسلت لوحة التحكم داخل شات الروم 🎙️")
+    if panel_msg is not None:
+        session.panel_message = panel_msg
+        session.panel_view = view
+        await interaction.followup.send(f"🟢 دخلت الروم **{vch.name}** وفتحت لوحة التحكم داخل شات الروم 🎛️")
     else:
-        await interaction.followup.send(f"هلا! ناديني بـ **{session.wake_word}** وأنا أرد عليك 🎙️", embed=emb, view=view)
-
-
-@bot.tree.command(name="panel", description="عرض لوحة التحكم (الكيبورد الأونلاين) للروم الحالي")
-async def panel(interaction: discord.Interaction):
-    sess = bot.session_objs.get(interaction.guild.id)
-    if not sess:
-        return await interaction.response.send_message("البوت مو صاعد بروم صوتي حالياً. استخدم `/join` أولاً.", ephemeral=True)
-    view = ControlPanelView(interaction.guild.id)
-    await interaction.response.send_message(embed=view.build_embed(), view=view)
+        panel_msg = await interaction.followup.send(f"🟢 ناديني بـ **{session.wake_word}** وأنا أرد عليك 🎙️", embed=emb, view=view, wait=True)
+        session.panel_message = panel_msg
+        session.panel_view = view
 
 
 @bot.tree.command(name="mode", description="تحديد منو يرد عليه البوت (الكل أو المطور فقط)")
@@ -2336,6 +2387,7 @@ async def leave(interaction: discord.Interaction):
         return await interaction.response.send_message("فقط المشرف أو الشخص اللي دخّلني يگدر يطلعني.", ephemeral=True)
     if sess:
         sess.player.stop_music()
+        await sess.refresh_panel(closed=True)
     bot.session_objs.pop(interaction.guild.id, None)
     task = bot.sessions.pop(interaction.guild.id, None)
     if task:
