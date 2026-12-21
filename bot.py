@@ -450,14 +450,13 @@ def build_system_prompt(
         "5) send_chat_message: اذا طلبوا منك تكتب شي او رابط او كود او ملخص بالشات. "
         "6) remember_user و get_memories و forget_memory: عندك ذاكرة دائمة تحفظ المعلومات عن الأشخاص عبر كل السيرفرات! قاعدة إلزامية: لا تگول أبداً (حفظت/راح أتذكر) بالكلام فقط بدون ما تستدعي أداة remember_user فعلياً! أي شخص يگلك احفظ اسمي / اسمي فلان / لقبي / محافظتي / لعبتي المفضلة / أو أي معلومة عن نفسه، استدعِ remember_user فوراً، وإذا طلب تنسى شي استخدم forget_memory. "
         "7) set_timer: اذا طلبوا منك تضبط مؤقت او منبه بعد مدة معينة (ثواني او دقايق). "
-        "8) update_game_score: لإدارة الألعاب والمسابقات الثقافية وحساب نقاط اللاعبين بالروم. "
-        "9) change_bot_settings: لتغيير إعدادات البوت (الصوت لبنت أو رجالي، اللهجة/الأسلوب، مدة السكوت، نغمات التنبيه، وضع النداء، الترحيب التلقائي، أو حماية المغادرة). "
-        "10) play_youtube: لتشغيل أغنية فوراً أو إضافتها لقائمة الانتظار (add_to_queue=true إذا طلب إضافتها للقائمة أو بعد الحالية). لا تغني بدالها، شغّلها بالأداة فوراً. "
-        "11) stop_youtube: اذا طلبوا منك توقف أو تطفي الأغنية وتفرّغ القائمة. "
-        "12) control_music: للتحكم الكامل بالأغاني والقائمة والراديو (pause مؤقت، resume استئناف، skip تخطي للتالية، loop_on/loop_off/toggle_loop تكرار الأغنية، autoplay_on/autoplay_off/toggle_autoplay تشغيل تلقائي ذكي لأغاني مشابهة بعد الانتهاء، show_queue عرض القائمة، clear_queue مسح القائمة، volume_up/volume_down/set_volume). "
-        "13) set_translator: لتشغيل أو إيقاف وضع المترجم الفوري بالروم لأي لغة (مثلاً: ترجم كلامي للإنجليزي/تركي/فرنسي/عربي، أو طفي المترجم). "
-        "14) moderate_member: لإدارة أعضاء الروم الصوتي للمطور والمشرفين فقط (mute كتم شخص، unmute فك الكتم، disconnect طرد شخص من الروم الصوتي). "
-        "15) generate_image: لإنشاء ورسم صور احترافية بالذكاء الاصطناعي فوراً بأفضل نموذج (عندما يطلب المستخدم: ارسملي، سويلي صورة، اصنع صورة، صمملي لوجو/خلفية...). "
+        "8) change_bot_settings: لتغيير إعدادات البوت (الصوت لبنت أو رجالي، اللهجة/الأسلوب، مدة السكوت، نغمات التنبيه، وضع النداء، الترحيب التلقائي، أو حماية المغادرة). "
+        "9) play_youtube: لتشغيل أغنية فوراً أو إضافتها لقائمة الانتظار (add_to_queue=true إذا طلب إضافتها للقائمة أو بعد الحالية). لا تغني بدالها، شغّلها بالأداة فوراً. "
+        "10) stop_youtube: اذا طلبوا منك توقف أو تطفي الأغنية وتفرّغ القائمة. "
+        "11) control_music: للتحكم الكامل بالأغاني والقائمة والراديو (pause مؤقت، resume استئناف، skip تخطي للتالية، loop_on/loop_off/toggle_loop تكرار الأغنية، autoplay_on/autoplay_off/toggle_autoplay تشغيل تلقائي ذكي لأغاني مشابهة بعد الانتهاء، show_queue عرض القائمة، clear_queue مسح القائمة، volume_up/volume_down/set_volume). "
+        "12) set_translator: لتشغيل أو إيقاف وضع المترجم الفوري بالروم لأي لغة (مثلاً: ترجم كلامي للإنجليزي/تركي/فرنسي/عربي، أو طفي المترجم). "
+        "13) moderate_member: لإدارة أعضاء الروم الصوتي للمطور والمشرفين فقط (mute كتم شخص، unmute فك الكتم، disconnect طرد شخص من الروم الصوتي). "
+        "14) generate_image: لإنشاء ورسم صور احترافية بالذكاء الاصطناعي فوراً بأفضل نموذج (عندما يطلب المستخدم: ارسملي، سويلي صورة، اصنع صورة، صمملي لوجو/خلفية...). "
         "مهم جداً — التعرّف الذكي على المتحدثين والأصوات: "
         "قبل كل جملة تسمعها بالروم راح توصلك ملاحظة بصيغة [المتحدث الآن: الاسم | الصفة | نبرة الصوت | الذاكرة]. "
         "هذا هو الشخص الحقيقي اللي دا يحجي وياك الآن! "
@@ -577,10 +576,9 @@ BOT_START_TIME = time.monotonic()
 _IMG_CANDIDATES = [
     os.getenv("GEMINI_IMAGE_MODEL", "").strip(),
     "gemini-3-pro-image-preview",
+    "gemini-3.1-flash-image-preview",
     "gemini-2.5-flash-image",
     "gemini-2.5-flash-image-preview",
-    "gemini-2.0-flash-preview-image-generation",
-    "gemini-2.0-flash-exp-image-generation",
 ]
 IMAGE_GEN_MODELS = list(dict.fromkeys(m for m in _IMG_CANDIDATES if m))
 
@@ -604,8 +602,8 @@ async def _enhance_image_prompt(prompt: str, force_english: bool = False) -> str
     return prompt
 
 
-def _fetch_flux_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None]:
-    """احتياط مجاني عالي الدقة (Flux AI) بدون مفاتيح إضافية في حال لم يدعم مفتاح Gemini إنشاء الصور."""
+def _fetch_pollinations_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
+    """احتياط مجاني عالي الدقة عبر Pollinations (Flux/Turbo) بالرابط الجديد gen.pollinations.ai."""
     import urllib.request
     import urllib.parse
     dims = {
@@ -617,30 +615,112 @@ def _fetch_flux_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[byt
     }
     w, h = dims.get(aspect_ratio, (1024, 1024))
     seed = int(time.time() * 1000) % 999999
-    q = urllib.parse.quote(en_prompt[:450], safe="")
-    url = f"https://image.pollinations.ai/prompt/{q}?width={w}&height={h}&model=flux&nologo=true&seed={seed}"
+    q = urllib.parse.quote(en_prompt[:400], safe="")
+    pol_key = os.getenv("POLLINATIONS_API_KEY", "").strip()
+    hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    if pol_key:
+        hdrs["Authorization"] = f"Bearer {pol_key}"
+
+    urls = [
+        (f"https://gen.pollinations.ai/image/{q}?width={w}&height={h}&model=flux&nologo=true&seed={seed}", "Flux AI"),
+        (f"https://gen.pollinations.ai/image/{q}?width={w}&height={h}&model=turbo&nologo=true&seed={seed}", "Turbo AI"),
+        (f"https://image.pollinations.ai/prompt/{q}?width={w}&height={h}&nologo=true&seed={seed}", "Pollinations AI"),
+    ]
+    last_err = None
+    for url, label in urls:
+        try:
+            req = urllib.request.Request(url, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=35) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                data = resp.read()
+                if data and len(data) > 2000 and ("image" in ctype or data[:4] in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1", b"RIFF")):
+                    return data, label, None
+                last_err = f"{label}: invalid response ({ctype})"
+        except Exception as e:
+            last_err = f"{label}: {e}"
+            print(f"[صور-AI] {last_err[:150]}")
+    return None, None, last_err
+
+
+def _fetch_aihorde_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
+    """احتياط مجاني مفتوح (AI Horde — FLUX / SDXL) بدون مفاتيح ويعمل من سيرفرات Railway بدون حظر."""
+    import urllib.request
+    dims = {
+        "1:1": (1024, 1024),
+        "16:9": (1024, 576),
+        "9:16": (576, 1024),
+        "4:3": (1024, 768),
+        "3:4": (768, 1024),
+    }
+    w, h = dims.get(aspect_ratio, (1024, 1024))
+    api_key = os.getenv("AIHORDE_API_KEY", "0000000000").strip() or "0000000000"
+    headers = {
+        "Content-Type": "application/json",
+        "apikey": api_key,
+        "Client-Agent": "ALSHKA-AI-DiscordBot:1.0",
+    }
+    payload = json.dumps({
+        "prompt": en_prompt[:500],
+        "params": {
+            "width": w,
+            "height": h,
+            "steps": 20,
+            "n": 1,
+            "sampler_name": "k_euler",
+        },
+        "models": ["FLUX.1-schnell", "AlbedoBase XL (SDXL)", "Juggernaut XL", "Deliberate"],
+        "r2": True,
+        "nsfw": False,
+        "censor_nsfw": True,
+    }).encode("utf-8")
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            data = resp.read()
-            if data and len(data) > 2000 and ("image" in ctype or data[:4] in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1", b"RIFF")):
-                return data, None
-            return None, f"استجابة غير صالحة ({ctype})"
+        req = urllib.request.Request("https://aihorde.net/api/v2/generate/async", data=payload, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            job = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        job_id = job.get("id")
+        if not job_id:
+            return None, None, f"AI Horde rejected: {job}"
+        deadline = time.monotonic() + 45.0
+        while time.monotonic() < deadline:
+            time.sleep(2.5)
+            chk_req = urllib.request.Request(f"https://aihorde.net/api/v2/generate/check/{job_id}", headers={"Client-Agent": "ALSHKA-AI-DiscordBot:1.0"})
+            with urllib.request.urlopen(chk_req, timeout=10) as resp:
+                st = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if st.get("faulted"):
+                return None, None, "AI Horde job faulted"
+            if st.get("done"):
+                res_req = urllib.request.Request(f"https://aihorde.net/api/v2/generate/status/{job_id}", headers={"Client-Agent": "ALSHKA-AI-DiscordBot:1.0"})
+                with urllib.request.urlopen(res_req, timeout=15) as resp:
+                    res = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                gens = res.get("generations") or []
+                if gens and gens[0].get("img"):
+                    img_url = gens[0]["img"]
+                    mdl_name = gens[0].get("model") or "AI Horde"
+                    if img_url.startswith("http"):
+                        with urllib.request.urlopen(urllib.request.Request(img_url, headers={"User-Agent": "Mozilla/5.0"}), timeout=20) as img_resp:
+                            raw = img_resp.read()
+                    else:
+                        import base64
+                        raw = base64.b64decode(img_url)
+                    if raw and len(raw) > 2000:
+                        return raw, mdl_name, None
+                return None, None, "AI Horde empty generation"
+        return None, None, "AI Horde timeout"
     except Exception as e:
-        return None, str(e)
+        print(f"[صور-AI] AI Horde err: {e!r}"[:160])
+        return None, None, str(e)
 
 
 async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
-    """إنشاء صورة عالية الدقة بأفضل نموذج Gemini Developer API مع احتياط Flux AI تلقائي."""
+    """إنشاء صورة عالية الدقة بأفضل نموذج Gemini Developer API مع احتياط Pollinations Flux و AI Horde."""
     ar = aspect_ratio if aspect_ratio in ("1:1", "16:9", "9:16", "4:3", "3:4") else "1:1"
     client = CLIENTS[API_VERSIONS[0]]
     enhanced = await _enhance_image_prompt(prompt, force_english=False)
     ar_hint = {"16:9": "wide cinematic 16:9 aspect ratio", "9:16": "vertical 9:16 portrait aspect ratio"}.get(ar, "square 1:1 composition")
     full_prompt = f"{enhanced}, {ar_hint}"
-    last_err = "تعذّر إنشاء الصورة حالياً"
+    errors: list[str] = []
 
-    # 1) نماذج Gemini Developer API الأصلية للصور (تتطلب response_modalities=["TEXT", "IMAGE"])
+    # 1) نماذج Gemini Developer API الأصلية للصور
     for mdl in IMAGE_GEN_MODELS:
         try:
             resp = await client.aio.models.generate_content(
@@ -663,19 +743,28 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
                             print(f"[صور-AI] تم الإنشاء بنجاح عبر {mdl} ({len(raw)} bytes)")
                             return raw, mdl, None
         except Exception as e:
-            last_err = str(e)
+            err_short = str(e)[:90]
+            errors.append(f"{mdl}: {err_short}")
             print(f"[صور-AI] {mdl} err:", repr(e)[:180])
 
-    # 2) احتياط تلقائي عالي الدقة (Flux AI) حتى يشتغل دائماً حتى على مفاتيح Gemini المجانية
+    # 2) احتياط Pollinations (Flux / Turbo) بالرابط الجديد gen.pollinations.ai
     en_prompt = await _enhance_image_prompt(prompt, force_english=True)
-    flux_bytes, flux_err = await asyncio.to_thread(_fetch_flux_fallback, en_prompt, ar)
-    if flux_bytes:
-        print(f"[صور-AI] تم الإنشاء بنجاح عبر Flux AI ({len(flux_bytes)} bytes)")
-        return flux_bytes, "Flux AI", None
-    if flux_err:
-        last_err = f"{last_err[:100]} | Flux: {flux_err[:80]}"
+    pol_bytes, pol_mdl, pol_err = await asyncio.to_thread(_fetch_pollinations_fallback, en_prompt, ar)
+    if pol_bytes:
+        print(f"[صور-AI] تم الإنشاء بنجاح عبر {pol_mdl} ({len(pol_bytes)} bytes)")
+        return pol_bytes, pol_mdl, None
+    if pol_err:
+        errors.append(pol_err[:90])
 
-    return None, None, last_err[:200]
+    # 3) احتياط AI Horde (FLUX.1-schnell / SDXL — يعمل من سيرفرات Railway مجاناً وبدون حظر)
+    horde_bytes, horde_mdl, horde_err = await asyncio.to_thread(_fetch_aihorde_fallback, en_prompt, ar)
+    if horde_bytes:
+        print(f"[صور-AI] تم الإنشاء بنجاح عبر AI Horde ({horde_mdl}, {len(horde_bytes)} bytes)")
+        return horde_bytes, horde_mdl, None
+    if horde_err:
+        errors.append(f"AIHorde: {horde_err[:80]}")
+
+    return None, None, " | ".join(errors[-2:])[:200] or "تعذّر إنشاء الصورة حالياً"
 
 BOT_TOOLS = types.Tool(
     function_declarations=[
@@ -777,19 +866,6 @@ BOT_TOOLS = types.Tool(
                     "label": types.Schema(type=types.Type.STRING, description="عنوان أو سبب التنبيه"),
                 },
                 required=["seconds"],
-            ),
-        ),
-        types.FunctionDeclaration(
-            name="update_game_score",
-            description="إدارة نقاط المسابقات والألعاب الصوتية الجماعية بالروم (إضافة نقاط، عرض النتائج، أو تصفير).",
-            parameters=types.Schema(
-                type=types.Type.OBJECT,
-                properties={
-                    "action": types.Schema(type=types.Type.STRING, description="add لإضافة نقاط، show لعرض النقاط، reset لتصفير اللعبة"),
-                    "player_name": types.Schema(type=types.Type.STRING, description="اسم اللاعب (مطلوب مع add)"),
-                    "points": types.Schema(type=types.Type.INTEGER, description="عدد النقاط المضافة (افتراضي 1)"),
-                },
-                required=["action"],
             ),
         ),
         types.FunctionDeclaration(
@@ -1580,7 +1656,6 @@ class VoiceSession:
         self._sink: GeminiSink | None = None
         self._move_lock = asyncio.Lock()
         self._last_moved_ch_id: int | None = getattr(getattr(vc, "channel", None), "id", None)
-        self.scores: dict[str, int] = {}
         self.active_timers: list[asyncio.Task] = []
         self.convo_open: bool = False
         self.active_users: dict[int, str] = {}
@@ -2665,18 +2740,6 @@ class VoiceSession:
             print(f"[مؤقت] تم ضبط مؤقت: {lbl} لمدة {secs}ث")
             return {"status": "started", "seconds": secs, "label": lbl}
 
-        if name == "update_game_score":
-            action = str(args.get("action", "show")).lower().strip()
-            if action == "reset":
-                self.scores.clear()
-                return {"status": "reset", "scores": {}}
-            if action == "add":
-                player = str(args.get("player_name", "")).strip() or caller_name or "لاعب"
-                pts = int(args.get("points", 1))
-                self.scores[player] = self.scores.get(player, 0) + pts
-                return {"status": "updated", "player": player, "score": self.scores[player], "scores": self.scores}
-            return {"scores": dict(sorted(self.scores.items(), key=lambda kv: kv[1], reverse=True))}
-
         if name == "change_bot_settings":
             # تغيير وضع الرد (الكل / المطور فقط) محصور بأوامر البوت ولوحة التحكم فقط
             args.pop("only_owner", None)
@@ -3559,17 +3622,6 @@ async def show_memory(interaction: discord.Interaction):
     if not parts:
         return await interaction.response.send_message("ماكو معلومات محفوظة بعد — احجي وياي بالروم وگلي شي عن نفسك وراح أحفظه فوراً! 🧠", ephemeral=True)
     await interaction.response.send_message("🧠 **الذاكرة المحفوظة:**\n\n" + "\n\n".join(parts)[:1950], ephemeral=True)
-
-
-@bot.tree.command(name="scores", description="عرض نقاط المسابقة الحالية بالروم")
-@app_commands.guild_only()
-async def show_scores(interaction: discord.Interaction):
-    sess = bot.session_objs.get(interaction.guild.id)
-    if not sess or not sess.scores:
-        return await interaction.response.send_message("ماكو مسابقة أو نقاط حالياً.", ephemeral=True)
-    ranked = sorted(sess.scores.items(), key=lambda kv: kv[1], reverse=True)
-    lines = [f"{i}. **{p}**: {s} نقطة" for i, (p, s) in enumerate(ranked, 1)]
-    await interaction.response.send_message("🏆 **نتائج المسابقة:**\n" + "\n".join(lines))
 
 
 @bot.tree.command(name="stats", description="لوحة إحصائيات البوت للمطور")
