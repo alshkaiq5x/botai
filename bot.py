@@ -146,6 +146,7 @@ DEFAULT_SETTINGS = {
     "wake_word": WAKE_WORD,
     "only_owner": True,
     "welcome_enabled": True,
+    "autoplay": False,
 }
 
 
@@ -426,7 +427,7 @@ def build_system_prompt(
         "9) change_bot_settings: لتغيير إعدادات البوت (الصوت لبنت أو رجالي، اللهجة/الأسلوب، مدة السكوت، نغمات التنبيه، وضع النداء، الترحيب التلقائي، أو حماية المغادرة). "
         "10) play_youtube: لتشغيل أغنية فوراً أو إضافتها لقائمة الانتظار (add_to_queue=true إذا طلب إضافتها للقائمة أو بعد الحالية). لا تغني بدالها، شغّلها بالأداة فوراً. "
         "11) stop_youtube: اذا طلبوا منك توقف أو تطفي الأغنية وتفرّغ القائمة. "
-        "12) control_music: للتحكم الكامل بالأغاني والقائمة (pause مؤقت، resume استئناف، skip تخطي للتالية، loop_on/loop_off/toggle_loop تكرار الأغنية، show_queue عرض القائمة، clear_queue مسح القائمة، volume_up/volume_down/set_volume). "
+        "12) control_music: للتحكم الكامل بالأغاني والقائمة والراديو (pause مؤقت، resume استئناف، skip تخطي للتالية، loop_on/loop_off/toggle_loop تكرار الأغنية، autoplay_on/autoplay_off/toggle_autoplay تشغيل تلقائي ذكي لأغاني مشابهة بعد الانتهاء، show_queue عرض القائمة، clear_queue مسح القائمة، volume_up/volume_down/set_volume). "
         "13) set_translator: لتشغيل أو إيقاف وضع المترجم الفوري بالروم لأي لغة (مثلاً: ترجم كلامي للإنجليزي/تركي/فرنسي/عربي، أو طفي المترجم). "
         "14) moderate_member: لإدارة أعضاء الروم الصوتي للمطور والمشرفين فقط (mute كتم شخص، unmute فك الكتم، disconnect طرد شخص من الروم الصوتي). "
         "مهم جداً — التعرّف الذكي على المتحدثين والأصوات: "
@@ -543,6 +544,7 @@ CLIENTS = {
 }
 COMBOS = [(v, m) for v in API_VERSIONS for m in MODELS]
 STATS = {"mic_packets": 0, "gemini_audio": 0}
+BOT_START_TIME = time.monotonic()
 
 BOT_TOOLS = types.Tool(
     function_declarations=[
@@ -690,9 +692,10 @@ BOT_TOOLS = types.Tool(
         types.FunctionDeclaration(
             name="control_music",
             description=(
-                "التحكم الكامل بصوت وتشغيل الأغاني وقائمة الانتظار: "
+                "التحكم الكامل بصوت وتشغيل الأغاني وقائمة الانتظار والراديو التلقائي: "
                 "إيقاف مؤقت (pause)، استئناف (resume)، تخطي للأغنية التالية (skip)، "
                 "تشغيل/إيقاف/تبديل التكرار (loop_on / loop_off / toggle_loop)، "
+                "تشغيل/إيقاف/تبديل الراديو التلقائي الذكي (autoplay_on / autoplay_off / toggle_autoplay)، "
                 "عرض القائمة (show_queue)، مسح القائمة (clear_queue)، "
                 "رفع الصوت (volume_up)، خفض الصوت (volume_down)، أو ضبط الصوت (set_volume من 10 إلى 150)."
             ),
@@ -701,7 +704,7 @@ BOT_TOOLS = types.Tool(
                 properties={
                     "action": types.Schema(
                         type=types.Type.STRING,
-                        description="الإجراء: pause أو resume أو skip أو loop_on أو loop_off أو toggle_loop أو show_queue أو clear_queue أو volume_up أو volume_down أو set_volume",
+                        description="الإجراء: pause أو resume أو skip أو loop_on أو loop_off أو toggle_loop أو autoplay_on أو autoplay_off أو toggle_autoplay أو show_queue أو clear_queue أو volume_up أو volume_down أو set_volume",
                     ),
                     "volume_percent": types.Schema(
                         type=types.Type.INTEGER,
@@ -1406,7 +1409,10 @@ class VoiceSession:
         self.translator_lang: str = ""
         self.music_queue: list[str] = []
         self.current_music_query: str = ""
+        self.last_played_title: str = ""
+        self.played_history: list[str] = []
         self.loop_song: bool = False
+        self.autoplay: bool = bool(cfg.get("autoplay", False))
         self._empty_since: float | None = None
         self._live_session = None
         self.scores: dict[str, int] = {}
@@ -1526,6 +1532,9 @@ class VoiceSession:
         if args.get("welcome_enabled") is not None:
             updates["welcome_enabled"] = bool(args["welcome_enabled"])
 
+        if args.get("autoplay") is not None:
+            updates["autoplay"] = bool(args["autoplay"])
+
         if args.get("wake_mode") is not None:
             updates["wake_mode"] = bool(args["wake_mode"])
             need_reconnect = True
@@ -1552,6 +1561,7 @@ class VoiceSession:
         self.beeps_enabled = bool(saved.get("beeps_enabled", True))
         self.only_owner = bool(saved.get("only_owner", True))
         self.welcome_enabled = bool(saved.get("welcome_enabled", True))
+        self.autoplay = bool(saved.get("autoplay", False))
         self.wake_mode = bool(saved.get("wake_mode", bool(WAKE_WORD)))
         if need_reconnect:
             self.reconnect_requested = True
@@ -1788,6 +1798,11 @@ class VoiceSession:
             self.allow_music_reply = True
             self.player.start_music(stream_url, title or query, http_headers=hdrs)
             self.current_music_query = query
+            self.last_played_title = title or query
+            if self.last_played_title not in self.played_history:
+                self.played_history.append(self.last_played_title)
+                if len(self.played_history) > 12:
+                    self.played_history[:] = self.played_history[-12:]
             if not self.vc.is_playing() and self._ensure_dave_ready():
                 self.vc.play(self.player)
             print(f"[يوتيوب] جاري تشغيل: {title}")
@@ -1841,6 +1856,25 @@ class VoiceSession:
             return True, "تم التخطي وماكو أغاني ثانية بالقائمة."
         return False, "ماكو أغنية تشتغل حالياً."
 
+    async def _suggest_next_song_ai(self, seed_title: str) -> str | None:
+        """اقتراح أغنية مشابهة بالذكاء الاصطناعي للراديو التلقائي بدون تكرار الأغاني السابقة."""
+        avoid = " | ".join(self.played_history[-10:])
+        prompt = (
+            f"اقترح اسم أغنية واحدة فقط مشابهة بالجو والفنان لأغنية: ({seed_title}). "
+            f"لا تكرر أياً من هذه الأغاني: ({avoid}). "
+            "اكتب اسم الفنان واسم الأغنية فقط في سطر واحد بدون أي شرح أو علامات ترقيم أو أرقام."
+        )
+        client = CLIENTS[API_VERSIONS[0]]
+        for mdl in ("gemini-2.5-flash", "gemini-2.0-flash"):
+            try:
+                resp = await client.aio.models.generate_content(model=mdl, contents=prompt)
+                txt = (getattr(resp, "text", None) or "").strip().splitlines()[0].strip(" -*\"'•")
+                if txt and len(txt) >= 3:
+                    return txt[:100]
+            except Exception as e:
+                print(f"[راديو-AI] {mdl} err:", repr(e)[:120])
+        return None
+
     async def _on_song_finished(self):
         if self.is_fetching_music or not self.vc.is_connected():
             return
@@ -1853,6 +1887,15 @@ class VoiceSession:
             print(f"[قائمة الأغاني] تشغيل التالية تلقائياً: {next_q}")
             await self.play_youtube_query(next_q)
             return
+        if self.autoplay and (self.last_played_title or self.current_music_query):
+            seed = self.last_played_title or self.current_music_query
+            self.set_status("📻 راديو ذكي — جاري اختيار أغنية مشابهة...")
+            suggestion = await self._suggest_next_song_ai(seed)
+            if suggestion:
+                print(f"[راديو-AI] تشغيل تلقائي مقترح: {suggestion}")
+                ok, _ = await self.play_youtube_query(suggestion)
+                if ok:
+                    return
         self.current_music_query = ""
         self.set_status("⏹️ انتهت الأغنية — جاهز للاستماع")
 
@@ -2359,6 +2402,19 @@ class VoiceSession:
                 self.allow_music_reply = True
                 self.set_status("🔁 تم تفعيل تكرار الأغنية" if self.loop_song else "🔁 تم إيقاف التكرار")
                 return {"status": "ok", "loop": self.loop_song, "instruction": "تأكيد قصير جداً بحالة التكرار."}
+            if action in ("autoplay_on", "autoplay_off", "toggle_autoplay"):
+                if action == "autoplay_on":
+                    new_ap = True
+                elif action == "autoplay_off":
+                    new_ap = False
+                else:
+                    new_ap = not self.autoplay
+                self.apply_settings_update({"autoplay": new_ap}, bypass_auth=True)
+                if self.beeps_enabled:
+                    self._play_audio(CMD_BEEP)
+                self.allow_music_reply = True
+                self.set_status("📻 تم تفعيل الراديو التلقائي الذكي" if new_ap else "📻 تم إيقاف الراديو التلقائي")
+                return {"status": "ok", "autoplay": new_ap, "instruction": "تأكيد قصير جداً بحالة الراديو التلقائي."}
             if action == "show_queue":
                 self.allow_music_reply = True
                 return {"status": "ok", "current": self.player.yt_title, "queue": self.music_queue[:10], "loop": self.loop_song}
@@ -2675,6 +2731,7 @@ class ControlPanelView(discord.ui.View):
         wake_word = sess.wake_word if sess else str(cfg.get("wake_word", WAKE_WORD))
         wake_mode = sess.wake_mode if sess else bool(cfg.get("wake_mode", True))
         welcome_on = sess.welcome_enabled if sess else bool(cfg.get("welcome_enabled", True))
+        autoplay_on = sess.autoplay if sess else bool(cfg.get("autoplay", False))
         playing = bool(sess and sess.player.is_playing_music())
         is_paused = bool(sess and sess.player.paused)
         loop_on = bool(sess and sess.loop_song)
@@ -2686,6 +2743,7 @@ class ControlPanelView(discord.ui.View):
         self.btn_skip_yt.disabled = not has_next
         self.btn_stop_yt.disabled = not playing and not bool(sess and sess.music_queue)
         self.btn_loop_yt.style = discord.ButtonStyle.success if loop_on else discord.ButtonStyle.secondary
+        self.btn_autoplay.style = discord.ButtonStyle.success if autoplay_on else discord.ButtonStyle.secondary
 
         self.btn_owner_mode.label = "المطور" if only_owner else "الكل"
         self.btn_owner_mode.emoji = "👑" if only_owner else "👥"
@@ -2706,6 +2764,7 @@ class ControlPanelView(discord.ui.View):
         voice = sess.voice_name if sess else str(cfg.get("voice", VOICE))
         wake_mode = sess.wake_mode if sess else bool(cfg.get("wake_mode", True))
         welcome_on = sess.welcome_enabled if sess else bool(cfg.get("welcome_enabled", True))
+        autoplay_on = sess.autoplay if sess else bool(cfg.get("autoplay", False))
         trans_lang = sess.translator_lang if sess else ""
         vol_pct = int((sess.player.music_volume if sess else 0.60) * 100)
         filled = max(0, min(8, round(vol_pct / 18.75)))
@@ -2715,16 +2774,21 @@ class ControlPanelView(discord.ui.View):
         ch_label = ch_name.name if ch_name else "الروم الصوتي"
 
         if sess and sess.player.is_playing_music():
-            loop_badge = "  •  🔁 تكرار" if sess.loop_song else ""
+            badges = []
+            if sess.loop_song:
+                badges.append("🔁 تكرار")
+            if autoplay_on:
+                badges.append("📻 راديو")
+            badge_txt = ("  •  " + " • ".join(badges)) if badges else ""
             if sess.player.paused:
                 color = discord.Color.from_rgb(245, 194, 66)
-                track_line = f"⏸️ **متوقفة مؤقتاً**{loop_badge}\n`{sess.player.yt_title[:75]}`"
+                track_line = f"⏸️ **متوقفة مؤقتاً**{badge_txt}\n`{sess.player.yt_title[:75]}`"
             else:
                 color = discord.Color.from_rgb(46, 204, 113)
-                track_line = f"▶️ **قيد التشغيل الآن**{loop_badge}\n`{sess.player.yt_title[:75]}`"
+                track_line = f"▶️ **قيد التشغيل الآن**{badge_txt}\n`{sess.player.yt_title[:75]}`"
         else:
             color = discord.Color.from_rgb(88, 101, 242)
-            track_line = "⏹️ لا توجد أغنية مشغّلة حالياً"
+            track_line = "⏹️ لا توجد أغنية مشغّلة حالياً" + ("  •  📻 راديو" if autoplay_on else "")
 
         music_lines = [track_line, f"🔊 `{vol_bar}` **{vol_pct}%**"]
         if sess and sess.music_queue:
@@ -2736,9 +2800,10 @@ class ControlPanelView(discord.ui.View):
         wake_txt = "🔒 بالاسم" if wake_mode else "🔓 مفتوح"
         trans_txt = f"🟢 {trans_lang}" if trans_lang else "⚪ مطفي"
         wel_txt = "🟢 شغّال" if welcome_on else "⚪ مطفي"
+        ap_txt = "🟢 شغّال" if autoplay_on else "⚪ مطفي"
         settings_block = (
             f"🎭 **{wake_word}** (`{voice}`)  •  {mode_txt}\n"
-            f"🎙️ {wake_txt}  •  🌍 {trans_txt}  •  👋 {wel_txt}"
+            f"🎙️ {wake_txt}  •  🌍 {trans_txt}  •  👋 {wel_txt}  •  📻 {ap_txt}"
         )
 
         status_raw = (sess.last_status_msg if sess else "🟢 جاهز للاستماع...").strip()
@@ -2820,7 +2885,7 @@ class ControlPanelView(discord.ui.View):
         self._sync_labels()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    # ── الصف الثاني: الصوت والشخصية ووضع الرد ──
+    # ── الصف الثاني: الصوت والراديو والشخصية ──
     @discord.ui.button(emoji="🔉", style=discord.ButtonStyle.secondary, row=1)
     async def btn_vol_down(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
@@ -2840,6 +2905,19 @@ class ControlPanelView(discord.ui.View):
         sess.player.music_volume = min(1.50, round(sess.player.music_volume + 0.20, 2))
         if sess.beeps_enabled:
             sess._play_audio(CMD_BEEP)
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(emoji="📻", style=discord.ButtonStyle.secondary, row=1)
+    async def btn_autoplay(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        new_ap = not sess.autoplay
+        sess.apply_settings_update({"autoplay": new_ap}, bypass_auth=True)
+        if sess.beeps_enabled:
+            sess._play_audio(CMD_BEEP)
+        sess.last_status_msg = "📻 تم تفعيل الراديو التلقائي الذكي" if new_ap else "📻 تم إيقاف الراديو التلقائي"
         self._sync_labels()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
@@ -2864,7 +2942,8 @@ class ControlPanelView(discord.ui.View):
         self._sync_labels()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="المطور", emoji="👑", style=discord.ButtonStyle.danger, row=1)
+    # ── الصف الثالث: وضع الرد، النداء، المترجم، الترحيب، والخروج ──
+    @discord.ui.button(label="المطور", emoji="👑", style=discord.ButtonStyle.danger, row=2)
     async def btn_owner_mode(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
@@ -2873,7 +2952,6 @@ class ControlPanelView(discord.ui.View):
         self._sync_labels()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    # ── الصف الثالث: النداء، المترجم، الترحيب، والخروج ──
     @discord.ui.button(label="بالاسم", emoji="🎙️", style=discord.ButtonStyle.primary, row=2)
     async def btn_wake_toggle(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
@@ -2896,7 +2974,7 @@ class ControlPanelView(discord.ui.View):
         self._sync_labels()
         await interaction.edit_original_response(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="ترحيب", emoji="👋", style=discord.ButtonStyle.success, row=2)
+    @discord.ui.button(emoji="👋", style=discord.ButtonStyle.success, row=2)
     async def btn_welcome(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
@@ -2905,7 +2983,7 @@ class ControlPanelView(discord.ui.View):
         self._sync_labels()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="خروج", emoji="🚪", style=discord.ButtonStyle.danger, row=2)
+    @discord.ui.button(emoji="🚪", style=discord.ButtonStyle.danger, row=2)
     async def btn_leave(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
@@ -3077,6 +3155,89 @@ async def show_scores(interaction: discord.Interaction):
     ranked = sorted(sess.scores.items(), key=lambda kv: kv[1], reverse=True)
     lines = [f"{i}. **{p}**: {s} نقطة" for i, (p, s) in enumerate(ranked, 1)]
     await interaction.response.send_message("🏆 **نتائج المسابقة:**\n" + "\n".join(lines))
+
+
+@bot.tree.command(name="stats", description="لوحة إحصائيات البوت للمطور")
+async def bot_stats(interaction: discord.Interaction):
+    is_admin = interaction.user.id == OWNER_ID or (
+        isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
+    )
+    if not is_admin:
+        return await interaction.response.send_message("🔒 هذا الأمر للمطور أو المشرفين فقط.", ephemeral=True)
+
+    uptime_sec = int(time.monotonic() - BOT_START_TIME)
+    days, rem = divmod(uptime_sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    uptime_parts = []
+    if days:
+        uptime_parts.append(f"{days} يوم")
+    if hours:
+        uptime_parts.append(f"{hours} ساعة")
+    if mins:
+        uptime_parts.append(f"{mins} دقيقة")
+    uptime_parts.append(f"{secs} ثانية")
+    uptime_str = " و ".join(uptime_parts)
+
+    mem_data = _load_memory()
+    users_count = len(mem_data.get("_users", {})) if isinstance(mem_data.get("_users"), dict) else 0
+    hist_count = sum(
+        len(v) for v in (mem_data.get("_history") or {}).values() if isinstance(v, list)
+    )
+    guild_mem_count = sum(
+        len(v) for k, v in mem_data.items() if k not in ("_users", "_history") and isinstance(v, dict)
+    )
+    music_active = sum(1 for s in bot.session_objs.values() if s.player.is_playing_music())
+    storage_status = "✅ دائم (`/data`)" if str(_data_dir) == "/data" else f"⚠️ مؤقت (`{_data_dir}`)"
+
+    active_lines = []
+    for gid, s in list(bot.session_objs.items())[:10]:
+        g = bot.get_guild(gid)
+        ch = getattr(s.vc, "channel", None)
+        g_name = g.name if g else str(gid)
+        c_name = ch.name if ch else "?"
+        tag = "🎵" if s.player.is_playing_music() else "🎙️"
+        active_lines.append(f"{tag} **{g_name}** — `{c_name}` ({s.wake_word})")
+
+    emb = discord.Embed(
+        title="📊 لوحة إحصائيات البوت",
+        color=discord.Color.from_rgb(88, 101, 242),
+    )
+    icon_url = bot.user.display_avatar.url if bot.user else None
+    if icon_url:
+        emb.set_thumbnail(url=icon_url)
+    emb.add_field(
+        name="🌐 السيرفرات والجلسات",
+        value=(
+            f"• **إجمالي السيرفرات:** {len(bot.guilds)}\n"
+            f"• **الرومات النشطة الآن:** {len(bot.session_objs)}\n"
+            f"• **جلسات تشغّل أغاني:** {music_active}"
+        ),
+        inline=False,
+    )
+    emb.add_field(
+        name="🧠 الذاكرة والتخزين",
+        value=(
+            f"• **أشخاص محفوظين عبر السيرفرات:** {users_count}\n"
+            f"• **سجلات ذاكرة السيرفرات:** {guild_mem_count}\n"
+            f"• **محادثات محفوظة:** {hist_count}\n"
+            f"• **مسار الحفظ:** {storage_status}"
+        ),
+        inline=False,
+    )
+    emb.add_field(
+        name="⚡ الأداء والتشغيل",
+        value=(
+            f"• **مدة التشغيل:** {uptime_str}\n"
+            f"• **أغاني بالكاش الفوري:** {len(_MUSIC_CACHE)}\n"
+            f"• **حزم صوت معالجة:** {STATS['mic_packets']:,} دخل • {STATS['gemini_audio']:,} رد"
+        ),
+        inline=False,
+    )
+    if active_lines:
+        emb.add_field(name="🔊 الجلسات النشطة حالياً", value="\n".join(active_lines), inline=False)
+    emb.set_footer(text="ALSHKA AI • Developer Dashboard", icon_url=icon_url)
+    await interaction.response.send_message(embed=emb, ephemeral=True)
 
 
 bot.run(TOKEN)
