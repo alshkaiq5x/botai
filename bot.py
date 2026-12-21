@@ -583,22 +583,56 @@ _IMG_CANDIDATES = [
 IMAGE_GEN_MODELS = list(dict.fromkeys(m for m in _IMG_CANDIDATES if m))
 
 
+def _translate_to_en_fallback(text: str) -> str:
+    """ترجمة احتياطية سريعة ودقيقة للعربي -> إنجليزي حتى لا يصل نص عربي خام لنماذج الرسم."""
+    import urllib.request
+    import urllib.parse
+    try:
+        url = (
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q="
+            + urllib.parse.quote(text[:450], safe="")
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if isinstance(data, list) and data and isinstance(data[0], list):
+                translated = "".join(seg[0] for seg in data[0] if isinstance(seg, list) and seg and seg[0])
+                if translated.strip():
+                    return translated.strip()
+    except Exception as e:
+        print("[صور-AI] translate fallback err:", repr(e)[:100])
+    return text
+
+
 async def _enhance_image_prompt(prompt: str, force_english: bool = False) -> str:
-    """تحسين وصف الصورة بالذكاء الاصطناعي لنتائج فائقة الجودة."""
+    """ترجمة دقيقة لوصف المستخدم بالعربي/العراقي إلى وصف إنجليزي مطابق تماماً لطلبه بدون تحريف."""
     client = CLIENTS[API_VERSIONS[0]]
-    lang_rule = "Write the enhanced prompt strictly in vivid, detailed English." if force_english else "Write a vivid, high-detail English image generation prompt preserving any Arabic text requested in quotes."
     sys_q = (
-        f"Convert this user request into a single stunning, detailed AI image generation prompt (lighting, composition, ultra-detailed, high quality). "
-        f"{lang_rule} Return ONLY the prompt text without quotes or explanations.\nRequest: {prompt}"
+        "You are a precise translator for AI image generation.\n"
+        "Translate the user's Arabic/Iraqi or English image request into clear, accurate English.\n"
+        "STRICT RULES:\n"
+        "1. Keep the EXACT subject, person, animal, object, action, clothing, colors, and setting the user asked for. NEVER invent a different subject.\n"
+        "2. Understand Iraqi Arabic slang accurately (e.g. بزونة=cat, سيارة=car, اسد=lion, ذيب=wolf, بغداد=Baghdad, مطر=rain, ليل=night, شمس=sun, بحر=sea, جبل=mountain, سيف=sword).\n"
+        "3. Add only brief visual quality tags at the end (e.g. 'highly detailed, sharp focus, realistic lighting, 8k').\n"
+        "4. Return ONLY the English prompt in one single line, no quotes, no Arabic, no explanation.\n"
+        f"User request: {prompt}"
     )
-    for mdl in ("gemini-2.5-flash", "gemini-2.0-flash"):
+    for mdl in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"):
         try:
             resp = await client.aio.models.generate_content(model=mdl, contents=sys_q)
-            txt = (getattr(resp, "text", None) or "").strip()
-            if txt and len(txt) >= 5:
-                return txt[:900]
-        except Exception:
-            continue
+            txt = (getattr(resp, "text", None) or "").strip().splitlines()[0].strip(" \"'")
+            if txt and len(txt) >= 3 and not any("\u0600" <= c <= "\u06FF" for c in txt):
+                print(f"[صور-AI] ترجمة الوصف ({mdl}): {prompt[:40]} -> {txt[:80]}")
+                return txt[:420]
+        except Exception as e:
+            print(f"[صور-AI] enhance {mdl} err:", repr(e)[:100])
+    # احتياط: ترجمة جوجل الفورية إذا تعذّر موديل النص حتى لا يصل نص عربي خام أبداً
+    if any("\u0600" <= c <= "\u06FF" for c in prompt):
+        tr = await asyncio.to_thread(_translate_to_en_fallback, prompt)
+        if tr and tr != prompt:
+            out = f"{tr}, highly detailed, sharp focus, cinematic lighting, high quality"
+            print(f"[صور-AI] ترجمة احتياطية: {prompt[:40]} -> {out[:80]}")
+            return out[:420]
     return prompt
 
 
@@ -712,13 +746,14 @@ def _fetch_aihorde_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[
         "User-Agent": "Mozilla/5.0",
     }
     payload = json.dumps({
-        "prompt": en_prompt[:450],
+        "prompt": f"{en_prompt[:420]} ### blurry, distorted, deformed, low quality, ugly, watermark, bad anatomy",
         "params": {
             "width": w,
             "height": h,
             "steps": steps,
             "n": 1,
-            "sampler_name": "k_euler",
+            "cfg_scale": 7.5,
+            "sampler_name": "k_euler_a",
         },
         "r2": True,
         "nsfw": False,
@@ -804,9 +839,8 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
             errors.append(f"{mdl}: {err_short}")
             print(f"[صور-AI] {mdl} err:", repr(e)[:180])
 
-    en_prompt = await _enhance_image_prompt(prompt, force_english=True)
-
     # 2) Hugging Face FLUX.1-schnell (فائق الدقة والسرعة عند إضافة HF_TOKEN المجاني في Railway)
+    en_prompt = enhanced
     hf_bytes, hf_mdl, hf_err = await asyncio.to_thread(_fetch_hf_flux, en_prompt, ar)
     if hf_bytes:
         print(f"[صور-AI] تم الإنشاء بنجاح عبر {hf_mdl} ({len(hf_bytes)} bytes)")
