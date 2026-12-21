@@ -1119,8 +1119,125 @@ def _parse_hex_color(raw: str | None) -> discord.Color:
     return discord.Color.from_rgb(88, 101, 242)
 
 
+def _role_perms_for_tier(tier: str) -> discord.Permissions:
+    """تحديد صلاحيات دسكورد الحقيقية المناسبة لكل فئة رتبة."""
+    t = (tier or "member").lower().strip()
+    if t in ("owner", "admin"):
+        return discord.Permissions(administrator=True)
+    if t in ("mod", "staff", "moderator"):
+        return discord.Permissions(
+            kick_members=True,
+            mute_members=True,
+            deafen_members=True,
+            move_members=True,
+            manage_messages=True,
+            moderate_members=True,
+            view_audit_log=True,
+            send_messages=True,
+            connect=True,
+            speak=True,
+        )
+    if t in ("vip", "booster"):
+        return discord.Permissions(
+            send_messages=True,
+            embed_links=True,
+            attach_files=True,
+            add_reactions=True,
+            connect=True,
+            speak=True,
+            stream=True,
+            priority_speaker=True,
+            change_nickname=True,
+        )
+    return discord.Permissions(
+        send_messages=True,
+        read_message_history=True,
+        add_reactions=True,
+        connect=True,
+        speak=True,
+        stream=True,
+    )
+
+
+def _build_channel_overwrites(
+    guild: discord.Guild,
+    access: str = "public",
+    readonly: bool = False,
+    tier_roles: dict[str, list[discord.Role]] | None = None,
+) -> dict:
+    """بناء صلاحيات الخصوصية (رومات خاصة للإدارة/المشرفين/VIP أو للقراءة فقط)."""
+    acc = (access or "public").lower().strip()
+    me = guild.me
+    t_roles = tier_roles or {}
+    overwrites: dict = {}
+
+    if acc in ("admin", "staff", "mod", "vip"):
+        overwrites[guild.default_role] = discord.PermissionOverwrite(view_channel=False, connect=False)
+        if me:
+            overwrites[me] = discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True, speak=True, manage_channels=True)
+        for r in guild.roles:
+            if r.permissions.administrator:
+                overwrites[r] = discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True, speak=True)
+        for r in t_roles.get("admin", []) + t_roles.get("owner", []):
+            overwrites[r] = discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True, speak=True)
+        if acc in ("staff", "mod"):
+            for r in t_roles.get("mod", []) + t_roles.get("staff", []):
+                overwrites[r] = discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True, speak=True)
+        elif acc == "vip":
+            for r in t_roles.get("vip", []) + t_roles.get("booster", []):
+                overwrites[r] = discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True, speak=True)
+    elif readonly:
+        overwrites[guild.default_role] = discord.PermissionOverwrite(view_channel=True, send_messages=False, add_reactions=True)
+        if me:
+            overwrites[me] = discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True)
+        for r in guild.roles:
+            if r.permissions.administrator:
+                overwrites[r] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+        for r in t_roles.get("admin", []) + t_roles.get("owner", []):
+            overwrites[r] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+    return overwrites
+
+
+async def _create_server_roles_from_plan(guild: discord.Guild, roles_spec: list[dict], reason: str) -> tuple[int, dict[str, list[discord.Role]]]:
+    """إنشاء رتب مميزة بألوان فخمة وصلاحيات حقيقية وإرجاع خريطة الرتب لربطها بالرومات الخاصة."""
+    me = guild.me
+    tier_roles: dict[str, list[discord.Role]] = {}
+    if not me or not me.guild_permissions.manage_roles:
+        return 0, tier_roles
+    existing_roles = {_norm_ar(r.name): r for r in guild.roles}
+    created = 0
+    for rs in (roles_spec or [])[:12]:
+        rname = str(rs.get("name", "")).strip()[:80]
+        tier = str(rs.get("tier", "member")).lower().strip()
+        if not rname:
+            continue
+        r_obj = existing_roles.get(_norm_ar(rname))
+        if r_obj is None:
+            try:
+                perms = _role_perms_for_tier(tier)
+                # لا نطلب administrator إذا البوت نفسه ما عنده administrator حتى لا يعطي 403
+                if perms.administrator and not me.guild_permissions.administrator:
+                    perms = _role_perms_for_tier("mod")
+                r_obj = await guild.create_role(
+                    name=rname,
+                    color=_parse_hex_color(rs.get("color")),
+                    permissions=perms,
+                    hoist=(tier != "member"),
+                    mentionable=(tier in ("admin", "mod", "staff", "vip")),
+                    reason=reason,
+                )
+                existing_roles[_norm_ar(rname)] = r_obj
+                created += 1
+                await asyncio.sleep(0.35)
+            except Exception as e:
+                print(f"[سيرفر-AI] create_role {rname} err: {e!r}")
+                continue
+        tier_roles.setdefault(tier, []).append(r_obj)
+    return created, tier_roles
+
+
 async def _ai_organize_server(guild: discord.Guild, theme: str = "", active_vc: discord.VoiceChannel | None = None) -> tuple[bool, str]:
-    """إعادة تصميم وترتيب كامل السيرفر الحالي بالذكاء: يحذف القديم غير المرتب ويبني نفس السيرفر بشكل أنيق وموحد."""
+    """إعادة تصميم وترتيب كامل السيرفر الحالي بالذكاء: يحذف القديم (رومات وأقسام ورولات) ويبني نفس السيرفر بشكل فخم مع رومات خاصة ورتب مميزة."""
     me = guild.me
     if me and not me.guild_permissions.manage_channels:
         return False, "رتبة البوت ما بيها صلاحية إدارة الرومات (Manage Channels) أو Administrator."
@@ -1140,31 +1257,59 @@ async def _ai_organize_server(guild: discord.Guild, theme: str = "", active_vc: 
         f"اسم السيرفر: ({guild.name}). الأسلوب المطلوب: ({theme_txt}).\n"
         f"الأقسام القديمة: {json.dumps(old_cats, ensure_ascii=False)}\n"
         f"الرومات القديمة: {json.dumps(old_chans, ensure_ascii=False)}\n\n"
-        "المطلوب: صمّم نسخة جديدة أجمل وأرقى وأكثر ترتيباً من **نفس هذا السيرفر** (حافظ على روح وأغراض الرومات الموجودة وحسّنها وأضف أي روم أساسي ناقص بتصميم موحّد وفخم).\n"
+        "المطلوب: صمّم نسخة جديدة أجمل وأرقى وأكثر ترتيباً من **نفس هذا السيرفر** تتضمن رومات عامة + رومات خاصة (للإدارة والمشرفين والـVIP) + رتب مميزة وأنيقة!\n"
         "أرجع JSON خام صالح فقط بهذا الشكل:\n"
         "{\n"
+        '  "roles": [\n'
+        '    {"name": "👑 المؤسس", "color": "#F1C40F", "tier": "owner"},\n'
+        '    {"name": "⚡ الإدارة", "color": "#E74C3C", "tier": "admin"},\n'
+        '    {"name": "🛡️ مشرف", "color": "#3498DB", "tier": "mod"},\n'
+        '    {"name": "💎 VIP مميز", "color": "#9B59B6", "tier": "vip"},\n'
+        '    {"name": "🔥 داعم السيرفر", "color": "#E91E63", "tier": "booster"},\n'
+        '    {"name": "🎮 لاعب", "color": "#1ABC9C", "tier": "member"},\n'
+        '    {"name": "🌟 عضو متفاعل", "color": "#E67E22", "tier": "member"},\n'
+        '    {"name": "👤 عضو", "color": "#95A5A6", "tier": "member"}\n'
+        "  ],\n"
         '  "categories": [\n'
         '    {\n'
         '      "name": "✦・الـمـعـلـومـات",\n'
+        '      "access": "public",\n'
         '      "channels": [\n'
-        '        {"name": "📜・القوانين", "type": "text", "topic": "قوانين السيرفر"},\n'
-        '        {"name": "📢・الاعلانات", "type": "text", "topic": "آخر الأخبار والتحديثات"}\n'
+        '        {"name": "📜・الـقـوانـيـن", "type": "text", "readonly": true, "topic": "قوانين السيرفر"},\n'
+        '        {"name": "📢・الاعـلانـات", "type": "text", "readonly": true, "topic": "آخر الأخبار والتحديثات"}\n'
         "      ]\n"
         "    },\n"
         '    {\n'
         '      "name": "✦・الـرومـات الـصـوتـيـة",\n'
+        '      "access": "public",\n'
         '      "channels": [\n'
         '        {"name": "🎙️・روم-عـام", "type": "voice"},\n'
         '        {"name": "🎮・الألـعـاب", "type": "voice"}\n'
         "      ]\n"
+        "    },\n"
+        '    {\n'
+        '      "name": "💎・قـسـم الـVIP الـخـاص",\n'
+        '      "access": "vip",\n'
+        '      "channels": [\n'
+        '        {"name": "💎・شـات-الـVIP", "type": "text"},\n'
+        '        {"name": "👑・صـوت-الـVIP", "type": "voice"}\n'
+        "      ]\n"
+        "    },\n"
+        '    {\n'
+        '      "name": "🔒・قـسـم الإدارة الـخـاص",\n'
+        '      "access": "staff",\n'
+        '      "channels": [\n'
+        '        {"name": "🛡️・شـات-الإدارة", "type": "text", "access": "staff"},\n'
+        '        {"name": "🔒・اجـتـمـاع-الإدارة", "type": "voice", "access": "admin"}\n'
+        "      ]\n"
         "    }\n"
-        "  ],\n"
-        '  "roles": [{"name": "👑 الإدارة", "color": "#F1C40F"}, {"name": "💎 VIP", "color": "#9B59B6"}]\n'
+        "  ]\n"
         "}\n"
         "قواعد صارمة:\n"
-        "1) صمّم 4 إلى 6 أقسام متناسقة وأنيقة، بكل قسم 2 إلى 5 رومات (نصية وصوتية) تغطي نفس استخدامات السيرفر القديم بشكل أجمل.\n"
-        "2) وحّد الزخرفة والإيموجي بين كل الأقسام والرومات حتى يكون شكل السيرفر فخم ومتناسق.\n"
-        "3) أرجع JSON خام فقط بدون أي شرح أو كلام إضافي."
+        "1) صمّم 7 إلى 9 رتب مميزة بألوان متناسقة وفخمة (owner, admin, mod, vip, booster, member).\n"
+        "2) صمّم 5 إلى 7 أقسام مرتّبة، تشمل حتماً: رومات معلومات للقراءة فقط (readonly=true)، رومات عامة (كتابة وصوت)، قسم VIP خاص (access=vip)، وقسم إدارة خاص مخفي عن الأعضاء (access=staff/admin).\n"
+        "3) لا تستخدم كلمة الديوانية أبداً.\n"
+        "4) أرجع JSON خام فقط بدون أي شرح."
     )
     raw = await _generate_text_fast(prompt)
     plan = _extract_json_obj(raw)
@@ -1179,19 +1324,42 @@ async def _ai_organize_server(guild: discord.Guild, theme: str = "", active_vc: 
     to_delete_cats = [c for c in list(guild.categories) if c.id not in log_cat_ids]
     deleted_chans = 0
     deleted_cats = 0
+    deleted_roles = 0
     created_cats = 0
     created_chans = 0
-    created_roles = 0
+    private_chans = 0
     first_new_vc: discord.VoiceChannel | None = None
     first_new_tc: discord.TextChannel | None = None
 
-    # 1) بناء الهيكلية الجديدة الأنيقة أولاً (حتى لو البوت بروم صوتي ينتقل للروم الجديد بأمان قبل حذف القديم)
-    for cat_spec in plan_cats[:8]:
+    # 1) تنظيف الرتب القديمة أولاً ثم إنشاء الرتب المميزة الجديدة حتى نربطها بصلاحيات الرومات الخاصة!
+    if me and me.guild_permissions.manage_roles:
+        for old_r in list(guild.roles):
+            if old_r.is_default() or old_r.managed or old_r >= me.top_role:
+                continue
+            try:
+                await old_r.delete(reason="تنظيف الرتب القديمة بعد إعادة التصميم بالذكاء")
+                deleted_roles += 1
+                await asyncio.sleep(0.30)
+            except Exception as e:
+                print(f"[سيرفر-AI] skip delete role {old_r.name}: {e!r}"[:120])
+
+    created_roles, tier_roles = await _create_server_roles_from_plan(
+        guild, plan.get("roles") or [], reason="إعادة تصميم السيرفر بالذكاء الاصطناعي"
+    )
+
+    # 2) بناء الأقسام والرومات الجديدة (العامة + الخاصة + القراءة فقط)
+    for cat_spec in plan_cats[:9]:
         cname = str(cat_spec.get("name", "")).strip()[:90]
         if not cname:
             continue
+        cat_access = str(cat_spec.get("access", "public")).lower().strip()
+        cat_ow = _build_channel_overwrites(guild, access=cat_access, readonly=False, tier_roles=tier_roles)
         try:
-            cat_obj = await guild.create_category(name=cname, reason="إعادة تصميم وترتيب السيرفر بالذكاء الاصطناعي")
+            cat_obj = await guild.create_category(
+                name=cname,
+                overwrites=cat_ow or None,
+                reason="إعادة تصميم وترتيب السيرفر بالذكاء الاصطناعي",
+            )
             created_cats += 1
             await asyncio.sleep(0.35)
         except Exception as e:
@@ -1201,23 +1369,32 @@ async def _ai_organize_server(guild: discord.Guild, theme: str = "", active_vc: 
             nm = str(ch_spec.get("name", "")).strip()[:90]
             ctype = str(ch_spec.get("type", "text")).lower().strip()
             topic = str(ch_spec.get("topic", "")).strip()[:200]
+            ch_access = str(ch_spec.get("access", cat_access)).lower().strip()
+            ch_ro = bool(ch_spec.get("readonly", False))
             if not nm:
                 continue
+            ch_ow = _build_channel_overwrites(guild, access=ch_access, readonly=ch_ro, tier_roles=tier_roles)
+            if ch_access in ("admin", "staff", "mod", "vip"):
+                private_chans += 1
             try:
                 if ctype == "voice":
-                    vc_new = await guild.create_voice_channel(name=nm, category=cat_obj, reason="إعادة تصميم السيرفر بالذكاء")
-                    if first_new_vc is None:
+                    vc_new = await guild.create_voice_channel(
+                        name=nm, category=cat_obj, overwrites=ch_ow or None, reason="إعادة تصميم السيرفر بالذكاء"
+                    )
+                    if first_new_vc is None and ch_access == "public":
                         first_new_vc = vc_new
                 else:
-                    tc_new = await guild.create_text_channel(name=nm, category=cat_obj, topic=topic or None, reason="إعادة تصميم السيرفر بالذكاء")
-                    if first_new_tc is None:
+                    tc_new = await guild.create_text_channel(
+                        name=nm, category=cat_obj, topic=topic or None, overwrites=ch_ow or None, reason="إعادة تصميم السيرفر بالذكاء"
+                    )
+                    if first_new_tc is None and ch_access == "public":
                         first_new_tc = tc_new
                 created_chans += 1
                 await asyncio.sleep(0.35)
             except Exception as e:
                 print(f"[سيرفر-AI] create_channel {nm} err: {e!r}")
 
-    # 2) نقل البوت والأعضاء الموجودين بالروم الصوتي النشط إلى الروم الصوتي الجديد قبل حذف القديم
+    # 3) نقل البوت والأعضاء الموجودين بالروم الصوتي النشط إلى الروم الصوتي الجديد قبل حذف القديم
     if active_vc is not None and first_new_vc is not None:
         try:
             for m in list(getattr(active_vc, "members", [])):
@@ -1231,7 +1408,7 @@ async def _ai_organize_server(guild: discord.Guild, theme: str = "", active_vc: 
         except Exception as e:
             print(f"[سيرفر-AI] move active_vc err: {e!r}")
 
-    # 3) حذف الرومات والأقسام القديمة لتنظيف السيرفر بالكامل
+    # 4) حذف الرومات والأقسام القديمة لتنظيف السيرفر بالكامل
     for old_ch in to_delete_chans:
         try:
             await old_ch.delete(reason="تنظيف الرومات القديمة بعد إعادة التصميم بالذكاء")
@@ -1248,47 +1425,14 @@ async def _ai_organize_server(guild: discord.Guild, theme: str = "", active_vc: 
         except Exception as e:
             print(f"[سيرفر-AI] skip delete cat {old_cat.name}: {e!r}"[:120])
 
-    # 4) حذف الرتب القديمة المخصصة (مع الحفاظ على @everyone ورتب البوتات/البوست والأعلى من البوت) ثم إنشاء الرتب الجديدة
-    deleted_roles = 0
-    if me and me.guild_permissions.manage_roles:
-        for old_r in list(guild.roles):
-            if old_r.is_default() or old_r.managed:
-                continue
-            if old_r >= me.top_role:
-                continue
-            try:
-                await old_r.delete(reason="تنظيف الرتب القديمة بعد إعادة التصميم بالذكاء")
-                deleted_roles += 1
-                await asyncio.sleep(0.30)
-            except Exception as e:
-                print(f"[سيرفر-AI] skip delete role {old_r.name}: {e!r}"[:120])
-
-        existing_roles = {_norm_ar(r.name) for r in guild.roles}
-        for rs in (plan.get("roles") or [])[:8]:
-            rname = str(rs.get("name", "")).strip()[:80]
-            if not rname or _norm_ar(rname) in existing_roles:
-                continue
-            try:
-                await guild.create_role(
-                    name=rname,
-                    color=_parse_hex_color(rs.get("color")),
-                    hoist=True,
-                    reason="إعادة تصميم السيرفر بالذكاء الاصطناعي",
-                )
-                existing_roles.add(_norm_ar(rname))
-                created_roles += 1
-                await asyncio.sleep(0.35)
-            except Exception as e:
-                print(f"[سيرفر-AI] create_role {rname} err: {e!r}")
-
     summary = (
-        f"✅ تم تنظيف وإعادة تصميم سيرفر **{guild.name}** بشكل أنيق بالكامل!\n"
+        f"✅ تم تنظيف وإعادة تصميم سيرفر **{guild.name}** بشكل فخم بالكامل!\n"
         f"• المحذوف القديم: **{deleted_chans}** روم، **{deleted_cats}** قسم، و **{deleted_roles}** رتبة\n"
         f"• أقسام جديدة أنيقة: **{created_cats}**\n"
-        f"• رومات جديدة مرتّبة: **{created_chans}**\n"
-        f"• رتب ملوّنة جديدة: **{created_roles}**"
+        f"• رومات جديدة: **{created_chans}** (منها **{private_chans}** روم خاص ومقفل 🔒)\n"
+        f"• رتب مميزة ملوّنة بصلاحياتها: **{created_roles}**"
     )
-    print(f"[سيرفر-AI] clean rebuild done on {guild.name}: del=({deleted_chans},{deleted_cats},{deleted_roles}) new=({created_cats},{created_chans},{created_roles})")
+    print(f"[سيرفر-AI] clean rebuild done on {guild.name}: del=({deleted_chans},{deleted_cats},{deleted_roles}) new=({created_cats},{created_chans},priv={private_chans},{created_roles})")
     if first_new_tc is not None:
         try:
             emb = discord.Embed(title="✨ تم إعادة تصميم السيرفر بالذكاء الاصطناعي", description=summary, color=discord.Color.green())
@@ -1300,7 +1444,7 @@ async def _ai_organize_server(guild: discord.Guild, theme: str = "", active_vc: 
 
 
 async def _ai_build_server_theme(guild: discord.Guild, theme: str) -> tuple[bool, str]:
-    """بناء هيكلية أقسام ورومات ورتب احترافية كاملة بالذكاء الاصطناعي حسب الثيم المطلوب."""
+    """بناء هيكلية أقسام ورومات (عامة وخاصة) ورتب مميزة كاملة بالذكاء الاصطناعي حسب الثيم المطلوب."""
     me = guild.me
     if me and not me.guild_permissions.manage_channels:
         return False, "رتبة البوت ما بيها صلاحية إدارة الرومات (Manage Channels) أو Administrator."
@@ -1308,35 +1452,42 @@ async def _ai_build_server_theme(guild: discord.Guild, theme: str) -> tuple[bool
     theme_txt = (theme or "سيرفر گيمنگ وسوالف عراقي احترافي").strip()
     prompt = (
         "أنت مصمم سيرفرات دسكورد محترف.\n"
-        f"صمّم هيكلية كاملة وفخمة لسيرفر دسكورد بهذا الثيم: ({theme_txt}).\n"
+        f"صمّم هيكلية كاملة وفخمة لسيرفر دسكورد بهذا الثيم: ({theme_txt}) مع رومات خاصة للإدارة والـVIP ورتب مميزة.\n"
         "أرجع JSON خام صالح فقط بهذا الشكل:\n"
         "{\n"
+        '  "roles": [{"name": "👑 الإدارة", "color": "#F1C40F", "tier": "admin"}, {"name": "🛡️ مشرف", "color": "#3498DB", "tier": "mod"}, {"name": "💎 VIP", "color": "#9B59B6", "tier": "vip"}, {"name": "🎮 لاعب", "color": "#1ABC9C", "tier": "member"}],\n'
         '  "categories": [\n'
-        '    {"name": "✦・الترحيب والمعلومات", "channels": [{"name": "📜・القوانين", "type": "text"}, {"name": "📢・الاعلانات", "type": "text"}]},\n'
-        '    {"name": "✦・الرومات الصوتية", "channels": [{"name": "🎙️ روم عام", "type": "voice"}, {"name": "🎮 روم الألعاب", "type": "voice"}]}\n'
-        "  ],\n"
-        '  "roles": [{"name": "👑 الإدارة", "color": "#F1C40F"}, {"name": "💎 VIP", "color": "#9B59B6"}, {"name": "🎮 لاعب", "color": "#3498DB"}]\n'
+        '    {"name": "✦・الترحيب والمعلومات", "access": "public", "channels": [{"name": "📜・القوانين", "type": "text", "readonly": true}, {"name": "📢・الاعلانات", "type": "text", "readonly": true}]},\n'
+        '    {"name": "✦・الرومات الصوتية", "access": "public", "channels": [{"name": "🎙️ روم عام", "type": "voice"}, {"name": "🎮 روم الألعاب", "type": "voice"}]},\n'
+        '    {"name": "💎・قسم VIP الخاص", "access": "vip", "channels": [{"name": "💎・شات-VIP", "type": "text"}, {"name": "👑・صوت-VIP", "type": "voice"}]},\n'
+        '    {"name": "🔒・قسم الإدارة", "access": "staff", "channels": [{"name": "🛡️・الإدارة", "type": "text"}, {"name": "🔒・اجتماع-الإدارة", "type": "voice", "access": "admin"}]}\n'
+        "  ]\n"
         "}\n"
-        "القواعد: صمّم 4 إلى 6 أقسام مرتّبة، بكل قسم 2 إلى 4 رومات (نصية وصوتية)، و 4 إلى 6 رتب بألوان متناسقة. أرجع JSON فقط."
+        "القواعد: صمّم 5 إلى 6 أقسام (منها أقسام خاصة للـVIP والإدارة) و 6 إلى 8 رتب مميزة بألوان متناسقة. لا تستخدم كلمة الديوانية. أرجع JSON فقط."
     )
     raw = await _generate_text_fast(prompt)
     plan = _extract_json_obj(raw)
     if not plan:
         return False, "تعذّر تصميم السيرفر بالذكاء الاصطناعي حالياً — جرّب مرة ثانية."
 
+    created_roles, tier_roles = await _create_server_roles_from_plan(
+        guild, plan.get("roles") or [], reason=f"بناء ثيم: {theme_txt[:60]}"
+    )
     created_cats = 0
     created_chans = 0
-    created_roles = 0
+    private_chans = 0
     existing_cats = {_norm_ar(c.name): c for c in guild.categories}
 
-    for cat_spec in (plan.get("categories") or [])[:8]:
+    for cat_spec in (plan.get("categories") or [])[:9]:
         cname = str(cat_spec.get("name", "")).strip()[:90]
         if not cname:
             continue
+        cat_access = str(cat_spec.get("access", "public")).lower().strip()
+        cat_ow = _build_channel_overwrites(guild, access=cat_access, readonly=False, tier_roles=tier_roles)
         cat_obj = existing_cats.get(_norm_ar(cname))
         if cat_obj is None:
             try:
-                cat_obj = await guild.create_category(name=cname, reason=f"بناء ثيم: {theme_txt[:60]}")
+                cat_obj = await guild.create_category(name=cname, overwrites=cat_ow or None, reason=f"بناء ثيم: {theme_txt[:60]}")
                 existing_cats[_norm_ar(cname)] = cat_obj
                 created_cats += 1
                 await asyncio.sleep(0.35)
@@ -1346,44 +1497,30 @@ async def _ai_build_server_theme(guild: discord.Guild, theme: str) -> tuple[bool
         for ch_spec in (cat_spec.get("channels") or [])[:8]:
             nm = str(ch_spec.get("name", "")).strip()[:90]
             ctype = str(ch_spec.get("type", "text")).lower().strip()
+            ch_access = str(ch_spec.get("access", cat_access)).lower().strip()
+            ch_ro = bool(ch_spec.get("readonly", False))
             if not nm:
                 continue
+            ch_ow = _build_channel_overwrites(guild, access=ch_access, readonly=ch_ro, tier_roles=tier_roles)
+            if ch_access in ("admin", "staff", "mod", "vip"):
+                private_chans += 1
             try:
                 if ctype == "voice":
-                    await guild.create_voice_channel(name=nm, category=cat_obj, reason=f"بناء ثيم: {theme_txt[:60]}")
+                    await guild.create_voice_channel(name=nm, category=cat_obj, overwrites=ch_ow or None, reason=f"بناء ثيم: {theme_txt[:60]}")
                 else:
-                    await guild.create_text_channel(name=nm, category=cat_obj, reason=f"بناء ثيم: {theme_txt[:60]}")
+                    await guild.create_text_channel(name=nm, category=cat_obj, overwrites=ch_ow or None, reason=f"بناء ثيم: {theme_txt[:60]}")
                 created_chans += 1
                 await asyncio.sleep(0.35)
             except Exception as e:
                 print(f"[سيرفر-AI] build ch {nm} err: {e!r}")
 
-    if me and me.guild_permissions.manage_roles:
-        existing_roles = {_norm_ar(r.name) for r in guild.roles}
-        for rs in (plan.get("roles") or [])[:8]:
-            rname = str(rs.get("name", "")).strip()[:80]
-            if not rname or _norm_ar(rname) in existing_roles:
-                continue
-            try:
-                await guild.create_role(
-                    name=rname,
-                    color=_parse_hex_color(rs.get("color")),
-                    hoist=True,
-                    reason=f"بناء ثيم: {theme_txt[:60]}",
-                )
-                existing_roles.add(_norm_ar(rname))
-                created_roles += 1
-                await asyncio.sleep(0.35)
-            except Exception as e:
-                print(f"[سيرفر-AI] build role {rname} err: {e!r}")
-
     summary = (
         f"✅ تم بناء وتصميم ثيم **{theme_txt[:60]}** بنجاح!\n"
         f"• الأقسام المُنشأة: **{created_cats}**\n"
-        f"• الرومات المُنشأة: **{created_chans}**\n"
-        f"• الرتب الملوّنة: **{created_roles}**"
+        f"• الرومات المُنشأة: **{created_chans}** (منها **{private_chans}** روم خاص 🔒)\n"
+        f"• الرتب المميزة الملوّنة: **{created_roles}**"
     )
-    print(f"[سيرفر-AI] build_theme done on {guild.name}: cats={created_cats} ch={created_chans} roles={created_roles}")
+    print(f"[سيرفر-AI] build_theme done on {guild.name}: cats={created_cats} ch={created_chans} priv={private_chans} roles={created_roles}")
     return True, summary
 
 
