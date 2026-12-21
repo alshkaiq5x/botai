@@ -1154,7 +1154,7 @@ async def _ai_organize_server(guild: discord.Guild, theme: str = "", active_vc: 
         '    {\n'
         '      "name": "✦・الـرومـات الـصـوتـيـة",\n'
         '      "channels": [\n'
-        '        {"name": "🎙️・الـديـوانـيـة", "type": "voice"},\n'
+        '        {"name": "🎙️・روم-عـام", "type": "voice"},\n'
         '        {"name": "🎮・الألـعـاب", "type": "voice"}\n'
         "      ]\n"
         "    }\n"
@@ -1313,7 +1313,7 @@ async def _ai_build_server_theme(guild: discord.Guild, theme: str) -> tuple[bool
         "{\n"
         '  "categories": [\n'
         '    {"name": "✦・الترحيب والمعلومات", "channels": [{"name": "📜・القوانين", "type": "text"}, {"name": "📢・الاعلانات", "type": "text"}]},\n'
-        '    {"name": "✦・الرومات الصوتية", "channels": [{"name": "🎙️ ديوانية عامة", "type": "voice"}, {"name": "🎮 روم الألعاب", "type": "voice"}]}\n'
+        '    {"name": "✦・الرومات الصوتية", "channels": [{"name": "🎙️ روم عام", "type": "voice"}, {"name": "🎮 روم الألعاب", "type": "voice"}]}\n'
         "  ],\n"
         '  "roles": [{"name": "👑 الإدارة", "color": "#F1C40F"}, {"name": "💎 VIP", "color": "#9B59B6"}, {"name": "🎮 لاعب", "color": "#3498DB"}]\n'
         "}\n"
