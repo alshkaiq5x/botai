@@ -1118,18 +1118,29 @@ class SecuritySuite:
                 target=actor, actor=actor, action=action_type, reason=detail, color=discord.Color.dark_red(),
             )
 
-    # ── تسجيل جميع أحداث Discord على البوت (Listener Hooks) ──
+    # ── تسجيل جميع أحداث Discord على البوت (متوافق 100% مع discord.Client) ──
+    def _hook(self, event_name: str, handler):
+        prev = getattr(self.bot, event_name, None)
+
+        async def _wrapped(*args, **kwargs):
+            if prev is not None:
+                await prev(*args, **kwargs)
+            try:
+                await handler(*args, **kwargs)
+            except Exception as e:
+                print(f"[SecuritySuite] {event_name} err:", repr(e)[:150])
+
+        setattr(self.bot, event_name, _wrapped)
+
     def attach_events(self):
         bot = self.bot
 
-        @bot.listen("on_ready")
         async def _sec_on_ready():
             bot.add_view(VerifyView(self))
             bot.add_view(TicketPanelView(self))
             bot.add_view(TicketControlView(self))
             print("[SecuritySuite] Persistent Views (Verify + Tickets) & Protection Engine active")
 
-        @bot.listen("on_member_join")
         async def _sec_member_join(member: discord.Member):
             guild = member.guild
             # 1) مراقبة إضافة البوتات (Bot Guard)
@@ -1182,7 +1193,6 @@ class SecuritySuite:
                 )
                 await self.apply_lockdown(guild, "server", reason="Anti-Raid Auto-Lockdown")
 
-        @bot.listen("on_member_remove")
         async def _sec_member_remove(member: discord.Member):
             actor, reason = await self.fetch_audit_actor(member.guild, discord.AuditLogAction.kick, member.id)
             if actor:
@@ -1196,7 +1206,6 @@ class SecuritySuite:
                     target=member, action="Member Leave", color=discord.Color.orange(),
                 )
 
-        @bot.listen("on_member_ban")
         async def _sec_ban(guild: discord.Guild, user: discord.User | discord.Member):
             actor, reason = await self.fetch_audit_actor(guild, discord.AuditLogAction.ban, user.id)
             await self.log_event(
@@ -1205,7 +1214,6 @@ class SecuritySuite:
             )
             await self._check_nuke_threshold(guild, actor, "mass_ban", limit=3, window=15.0, detail="حظر جماعي للأعضاء")
 
-        @bot.listen("on_member_unban")
         async def _sec_unban(guild: discord.Guild, user: discord.User):
             actor, reason = await self.fetch_audit_actor(guild, discord.AuditLogAction.unban, user.id)
             await self.log_event(
@@ -1213,7 +1221,6 @@ class SecuritySuite:
                 target=user, actor=actor, action="Unban", reason=reason or "—", color=discord.Color.green(),
             )
 
-        @bot.listen("on_member_update")
         async def _sec_member_update(before: discord.Member, after: discord.Member):
             guild = after.guild
             if before.nick != after.nick:
@@ -1260,7 +1267,6 @@ class SecuritySuite:
                         reason="تم رصد منح رتبة Administrator من غير مالك السيرفر", color=discord.Color.dark_red(),
                     )
 
-        @bot.listen("on_voice_state_update")
         async def _sec_voice(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
             if member.bot:
                 return
@@ -1285,7 +1291,6 @@ class SecuritySuite:
                     affected=f"{before.channel.name} -> {after.channel.name}", color=discord.Color.gold(),
                 )
 
-        @bot.listen("on_message")
         async def _sec_antispam(message: discord.Message):
             # لا نسجل ولا نتدخل أبداً بالرسائل الخاصة (DMs)
             if not message.guild or message.author.bot:
@@ -1364,7 +1369,6 @@ class SecuritySuite:
                 else:
                     self._last_msg_text[key] = (content.strip(), 1)
 
-        @bot.listen("on_message_delete")
         async def _sec_msg_del(message: discord.Message):
             if not message.guild or message.author.bot:
                 return
@@ -1376,7 +1380,6 @@ class SecuritySuite:
                 color=discord.Color.red(),
             )
 
-        @bot.listen("on_message_edit")
         async def _sec_msg_edit(before: discord.Message, after: discord.Message):
             if not after.guild or after.author.bot or before.content == after.content:
                 return
@@ -1388,7 +1391,6 @@ class SecuritySuite:
                 color=discord.Color.gold(),
             )
 
-        @bot.listen("on_bulk_message_delete")
         async def _sec_bulk_del(messages: list[discord.Message]):
             if not messages or not messages[0].guild:
                 return
@@ -1398,7 +1400,6 @@ class SecuritySuite:
                 affected=messages[0].channel.mention, color=discord.Color.dark_red(),
             )
 
-        @bot.listen("on_guild_channel_create")
         async def _sec_ch_create(channel: discord.abc.GuildChannel):
             actor, _ = await self.fetch_audit_actor(channel.guild, discord.AuditLogAction.channel_create, channel.id)
             await self.log_event(
@@ -1407,7 +1408,6 @@ class SecuritySuite:
             )
             await self._check_nuke_threshold(channel.guild, actor, "channel_create", limit=5, window=12.0, detail="إنشاء قنوات جماعي")
 
-        @bot.listen("on_guild_channel_delete")
         async def _sec_ch_delete(channel: discord.abc.GuildChannel):
             actor, _ = await self.fetch_audit_actor(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
             await self.log_event(
@@ -1416,7 +1416,6 @@ class SecuritySuite:
             )
             await self._check_nuke_threshold(channel.guild, actor, "channel_delete", limit=3, window=12.0, detail="حذف قنوات جماعي")
 
-        @bot.listen("on_guild_channel_update")
         async def _sec_ch_update(before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
             if before.name == after.name:
                 return
@@ -1426,7 +1425,6 @@ class SecuritySuite:
                 actor=actor, action="Channel Rename", affected=f"{before.name} -> {after.name}", color=discord.Color.gold(),
             )
 
-        @bot.listen("on_guild_role_create")
         async def _sec_role_create(role: discord.Role):
             actor, _ = await self.fetch_audit_actor(role.guild, discord.AuditLogAction.role_create, role.id)
             await self.log_event(
@@ -1435,7 +1433,6 @@ class SecuritySuite:
             )
             await self._check_nuke_threshold(role.guild, actor, "role_create", limit=5, window=12.0, detail="إنشاء رتب جماعي")
 
-        @bot.listen("on_guild_role_delete")
         async def _sec_role_delete(role: discord.Role):
             actor, _ = await self.fetch_audit_actor(role.guild, discord.AuditLogAction.role_delete, role.id)
             await self.log_event(
@@ -1444,7 +1441,6 @@ class SecuritySuite:
             )
             await self._check_nuke_threshold(role.guild, actor, "role_delete", limit=3, window=12.0, detail="حذف رتب جماعي")
 
-        @bot.listen("on_guild_role_update")
         async def _sec_role_update(before: discord.Role, after: discord.Role):
             if before.name == after.name and before.permissions == after.permissions:
                 return
@@ -1456,7 +1452,6 @@ class SecuritySuite:
             if not before.permissions.administrator and after.permissions.administrator and actor and not self.is_protected(after.guild, actor.id):
                 await self._check_nuke_threshold(after.guild, actor, "admin_perm_escalate", limit=1, window=60.0, detail=f"منح Administrator لرتبة {after.name}")
 
-        @bot.listen("on_webhooks_update")
         async def _sec_webhooks(channel: discord.abc.GuildChannel):
             actor, _ = await self.fetch_audit_actor(channel.guild, discord.AuditLogAction.webhook_create)
             await self.log_event(
@@ -1465,7 +1460,6 @@ class SecuritySuite:
             )
             await self._check_nuke_threshold(channel.guild, actor, "webhook_spam", limit=3, window=15.0, detail="إنشاء/تعديل Webhooks مشبوه")
 
-        @bot.listen("on_invite_create")
         async def _sec_inv_create(invite: discord.Invite):
             if not invite.guild:
                 return
@@ -1475,7 +1469,6 @@ class SecuritySuite:
                 affected=f"`{invite.code}` -> #{getattr(invite.channel, 'name', '?')}", color=discord.Color.green(),
             )
 
-        @bot.listen("on_invite_delete")
         async def _sec_inv_del(invite: discord.Invite):
             if not invite.guild:
                 return
@@ -1484,7 +1477,6 @@ class SecuritySuite:
                 action="Invite Delete", affected=f"`{invite.code}`", color=discord.Color.red(),
             )
 
-        @bot.listen("on_guild_update")
         async def _sec_guild_update(before: discord.Guild, after: discord.Guild):
             if before.name == after.name and before.afk_channel == after.afk_channel and before.icon == after.icon:
                 return
@@ -1494,6 +1486,28 @@ class SecuritySuite:
                 actor=actor, action="Server Settings Updated",
                 affected=f"{before.name} -> {after.name}", color=discord.Color.gold(),
             )
+
+        self._hook("on_ready", _sec_on_ready)
+        self._hook("on_member_join", _sec_member_join)
+        self._hook("on_member_remove", _sec_member_remove)
+        self._hook("on_member_ban", _sec_ban)
+        self._hook("on_member_unban", _sec_unban)
+        self._hook("on_member_update", _sec_member_update)
+        self._hook("on_voice_state_update", _sec_voice)
+        self._hook("on_message", _sec_antispam)
+        self._hook("on_message_delete", _sec_msg_del)
+        self._hook("on_message_edit", _sec_msg_edit)
+        self._hook("on_bulk_message_delete", _sec_bulk_del)
+        self._hook("on_guild_channel_create", _sec_ch_create)
+        self._hook("on_guild_channel_delete", _sec_ch_delete)
+        self._hook("on_guild_channel_update", _sec_ch_update)
+        self._hook("on_guild_role_create", _sec_role_create)
+        self._hook("on_guild_role_delete", _sec_role_delete)
+        self._hook("on_guild_role_update", _sec_role_update)
+        self._hook("on_webhooks_update", _sec_webhooks)
+        self._hook("on_invite_create", _sec_inv_create)
+        self._hook("on_invite_delete", _sec_inv_del)
+        self._hook("on_guild_update", _sec_guild_update)
 
     # ── نظام Lockdown & Panic Mode مع حفظ واسترجاع الصلاحيات السابقة ──
     async def apply_lockdown(
