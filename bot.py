@@ -579,9 +579,10 @@ _IMG_CANDIDATES = [
     "gemini-3-pro-image-preview",
     "gemini-2.5-flash-image",
     "gemini-2.5-flash-image-preview",
+    "gemini-2.0-flash-preview-image-generation",
+    "gemini-2.0-flash-exp-image-generation",
 ]
 IMAGE_GEN_MODELS = list(dict.fromkeys(m for m in _IMG_CANDIDATES if m))
-IMAGEN_FALLBACK_MODELS = ("imagen-4.0-generate-001", "imagen-3.0-generate-002")
 
 
 async def _enhance_image_prompt(prompt: str, force_english: bool = False) -> str:
@@ -603,26 +604,49 @@ async def _enhance_image_prompt(prompt: str, force_english: bool = False) -> str
     return prompt
 
 
+def _fetch_flux_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None]:
+    """احتياط مجاني عالي الدقة (Flux AI) بدون مفاتيح إضافية في حال لم يدعم مفتاح Gemini إنشاء الصور."""
+    import urllib.request
+    import urllib.parse
+    dims = {
+        "1:1": (1024, 1024),
+        "16:9": (1280, 720),
+        "9:16": (720, 1280),
+        "4:3": (1024, 768),
+        "3:4": (768, 1024),
+    }
+    w, h = dims.get(aspect_ratio, (1024, 1024))
+    seed = int(time.time() * 1000) % 999999
+    q = urllib.parse.quote(en_prompt[:450], safe="")
+    url = f"https://image.pollinations.ai/prompt/{q}?width={w}&height={h}&model=flux&nologo=true&seed={seed}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            data = resp.read()
+            if data and len(data) > 2000 and ("image" in ctype or data[:4] in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1", b"RIFF")):
+                return data, None
+            return None, f"استجابة غير صالحة ({ctype})"
+    except Exception as e:
+        return None, str(e)
+
+
 async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
-    """إنشاء صورة عالية الدقة بأفضل نموذج Gemini Image (Nano Banana Pro / Nano Banana) مع احتياط Imagen 4/3."""
+    """إنشاء صورة عالية الدقة بأفضل نموذج Gemini Developer API مع احتياط Flux AI تلقائي."""
     ar = aspect_ratio if aspect_ratio in ("1:1", "16:9", "9:16", "4:3", "3:4") else "1:1"
     client = CLIENTS[API_VERSIONS[0]]
     enhanced = await _enhance_image_prompt(prompt, force_english=False)
+    ar_hint = {"16:9": "wide cinematic 16:9 aspect ratio", "9:16": "vertical 9:16 portrait aspect ratio"}.get(ar, "square 1:1 composition")
+    full_prompt = f"{enhanced}, {ar_hint}"
     last_err = "تعذّر إنشاء الصورة حالياً"
 
-    # 1) نماذج Gemini الأصلية للصور (الأفضل والأدق)
+    # 1) نماذج Gemini Developer API الأصلية للصور (تتطلب response_modalities=["TEXT", "IMAGE"])
     for mdl in IMAGE_GEN_MODELS:
         try:
-            cfg_args: dict = {"response_modalities": ["IMAGE"]}
-            if hasattr(types, "ImageConfig"):
-                try:
-                    cfg_args["image_config"] = types.ImageConfig(aspect_ratio=ar)
-                except Exception:
-                    pass
             resp = await client.aio.models.generate_content(
                 model=mdl,
-                contents=enhanced,
-                config=types.GenerateContentConfig(**cfg_args),
+                contents=full_prompt,
+                config=types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]),
             )
             candidates = getattr(resp, "candidates", None) or []
             for cand in candidates:
@@ -640,25 +664,16 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
                             return raw, mdl, None
         except Exception as e:
             last_err = str(e)
-            print(f"[صور-AI] {mdl} err:", repr(e)[:150])
+            print(f"[صور-AI] {mdl} err:", repr(e)[:180])
 
-    # 2) احتياط Imagen 4 / Imagen 3
+    # 2) احتياط تلقائي عالي الدقة (Flux AI) حتى يشتغل دائماً حتى على مفاتيح Gemini المجانية
     en_prompt = await _enhance_image_prompt(prompt, force_english=True)
-    for mdl in IMAGEN_FALLBACK_MODELS:
-        try:
-            resp = await client.aio.models.generate_images(
-                model=mdl,
-                prompt=en_prompt,
-                config=types.GenerateImagesConfig(number_of_images=1, aspect_ratio=ar),
-            )
-            imgs = getattr(resp, "generated_images", None) or []
-            if imgs and getattr(imgs[0], "image", None) and getattr(imgs[0].image, "image_bytes", None):
-                raw = imgs[0].image.image_bytes
-                print(f"[صور-AI] تم الإنشاء بنجاح عبر {mdl} ({len(raw)} bytes)")
-                return raw, mdl, None
-        except Exception as e:
-            last_err = str(e)
-            print(f"[صور-AI] {mdl} err:", repr(e)[:150])
+    flux_bytes, flux_err = await asyncio.to_thread(_fetch_flux_fallback, en_prompt, ar)
+    if flux_bytes:
+        print(f"[صور-AI] تم الإنشاء بنجاح عبر Flux AI ({len(flux_bytes)} bytes)")
+        return flux_bytes, "Flux AI", None
+    if flux_err:
+        last_err = f"{last_err[:100]} | Flux: {flux_err[:80]}"
 
     return None, None, last_err[:200]
 
