@@ -576,13 +576,63 @@ BOT_START_TIME = time.monotonic()
 IMAGE_CLIENT = genai.Client(api_key=GEMINI_KEY)
 _IMG_CANDIDATES = [
     os.getenv("GEMINI_IMAGE_MODEL", "").strip(),
+    "gemini-3.1-flash-image",
+    "gemini-3-pro-image",
     "gemini-2.5-flash-image",
-    "gemini-3-pro-image-preview",
-    "gemini-3.1-flash-image-preview",
-    "gemini-2.5-flash-image-preview",
+    "gemini-3.1-flash-lite-image",
 ]
 IMAGE_GEN_MODELS = list(dict.fromkeys(m for m in _IMG_CANDIDATES if m))
 _DISCOVERED_IMG_MODELS: list[str] | None = None
+_DISCOVERED_TEXT_MODELS: list[str] | None = None
+
+
+def _discover_gemini_text_models() -> list[str]:
+    """اكتشاف أحدث نماذج Gemini النصية السريعة المتاحة فعلياً على المفتاح (تجنّباً لأخطاء 404 للنماذج القديمة)."""
+    global _DISCOVERED_TEXT_MODELS
+    if _DISCOVERED_TEXT_MODELS is not None:
+        return _DISCOVERED_TEXT_MODELS
+    preferred = []
+    fallback = []
+    try:
+        for m in IMAGE_CLIENT.models.list():
+            mname = (getattr(m, "name", None) or "").replace("models/", "").strip()
+            low = mname.lower()
+            if not mname or "gemini" not in low:
+                continue
+            if any(x in low for x in ("image", "imagen", "live", "tts", "audio", "embed", "veo", "robotics", "computer", "deep-research")):
+                continue
+            methods = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+            if methods and not any("generateContent" in str(x) or "generate_content" in str(x) for x in methods):
+                continue
+            if "flash" in low:
+                preferred.append(mname)
+            else:
+                fallback.append(mname)
+    except Exception as e:
+        print("[نص-Gemini] list models err:", repr(e)[:120])
+    # نرتب الأحدث أولاً (مثلاً gemini-3.x قبل gemini-2.x)
+    preferred.sort(reverse=True)
+    fallback.sort(reverse=True)
+    found = list(dict.fromkeys(preferred + fallback))
+    if not found:
+        found = ["gemini-3.1-flash-lite", "gemini-3-flash", "gemini-2.5-flash-lite"]
+    _DISCOVERED_TEXT_MODELS = found[:6]
+    print(f"[نص-Gemini] النماذج النصية المتاحة: {_DISCOVERED_TEXT_MODELS}")
+    return _DISCOVERED_TEXT_MODELS
+
+
+async def _generate_text_fast(prompt: str) -> str | None:
+    """توليد نص سريع بأحدث نموذج Gemini متاح فعلياً على حسابك."""
+    models = await asyncio.to_thread(_discover_gemini_text_models)
+    for mdl in models:
+        try:
+            resp = await IMAGE_CLIENT.aio.models.generate_content(model=mdl, contents=prompt)
+            txt = (getattr(resp, "text", None) or "").strip()
+            if txt:
+                return txt
+        except Exception as e:
+            print(f"[نص-Gemini] {mdl} err:", repr(e)[:120])
+    return None
 
 
 def _discover_gemini_image_models() -> list[str]:
@@ -607,9 +657,23 @@ def _discover_gemini_image_models() -> list[str]:
 
 
 def _translate_to_en_fallback(text: str) -> str:
-    """ترجمة احتياطية سريعة ودقيقة للعربي -> إنجليزي حتى لا يصل نص عربي خام لنماذج الرسم."""
+    """ترجمة احتياطية سريعة ودقيقة للعربي -> إنجليزي عبر MyMemory ثم Google Translate."""
     import urllib.request
     import urllib.parse
+    try:
+        url = (
+            "https://api.mymemory.translated.net/get?q="
+            + urllib.parse.quote(text[:400], safe="")
+            + "&langpair=ar|en"
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            tr = ((data.get("responseData") or {}).get("translatedText") or "").strip()
+            if tr and not any("\u0600" <= c <= "\u06FF" for c in tr):
+                return tr
+    except Exception as e:
+        print("[صور-AI] mymemory translate err:", repr(e)[:100])
     try:
         url = (
             "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q="
@@ -623,13 +687,12 @@ def _translate_to_en_fallback(text: str) -> str:
                 if translated.strip():
                     return translated.strip()
     except Exception as e:
-        print("[صور-AI] translate fallback err:", repr(e)[:100])
+        print("[صور-AI] google translate err:", repr(e)[:100])
     return text
 
 
 async def _enhance_image_prompt(prompt: str, force_english: bool = False) -> str:
     """ترجمة دقيقة لوصف المستخدم بالعربي/العراقي إلى وصف إنجليزي مطابق تماماً لطلبه بدون تحريف."""
-    client = CLIENTS[API_VERSIONS[0]]
     sys_q = (
         "You are a precise translator for AI image generation.\n"
         "Translate the user's Arabic/Iraqi or English image request into clear, accurate English.\n"
@@ -640,21 +703,18 @@ async def _enhance_image_prompt(prompt: str, force_english: bool = False) -> str
         "4. Return ONLY the English prompt in one single line, no quotes, no Arabic, no explanation.\n"
         f"User request: {prompt}"
     )
-    for mdl in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"):
-        try:
-            resp = await client.aio.models.generate_content(model=mdl, contents=sys_q)
-            txt = (getattr(resp, "text", None) or "").strip().splitlines()[0].strip(" \"'")
-            if txt and len(txt) >= 3 and not any("\u0600" <= c <= "\u06FF" for c in txt):
-                print(f"[صور-AI] ترجمة الوصف ({mdl}): {prompt[:40]} -> {txt[:80]}")
-                return txt[:420]
-        except Exception as e:
-            print(f"[صور-AI] enhance {mdl} err:", repr(e)[:100])
-    # احتياط: ترجمة جوجل الفورية إذا تعذّر موديل النص حتى لا يصل نص عربي خام أبداً
+    txt = await _generate_text_fast(sys_q)
+    if txt:
+        line = txt.splitlines()[0].strip(" \"'")
+        if line and len(line) >= 3 and not any("\u0600" <= c <= "\u06FF" for c in line):
+            print(f"[صور-AI] ترجمة Gemini: {prompt[:40]} -> {line[:90]}")
+            return line[:420]
+    # احتياط: ترجمة فورية إذا تعذّر موديل النص حتى لا يصل نص عربي خام أبداً
     if any("\u0600" <= c <= "\u06FF" for c in prompt):
         tr = await asyncio.to_thread(_translate_to_en_fallback, prompt)
         if tr and tr != prompt:
             out = f"{tr}, highly detailed, sharp focus, cinematic lighting, high quality"
-            print(f"[صور-AI] ترجمة احتياطية: {prompt[:40]} -> {out[:80]}")
+            print(f"[صور-AI] ترجمة احتياطية: {prompt[:40]} -> {out[:90]}")
             return out[:420]
     return prompt
 
@@ -882,13 +942,14 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
     if hf_err:
         errors.append(hf_err[:90])
 
-    # 3) احتياط Pollinations (Flux / Turbo)
-    pol_bytes, pol_mdl, pol_err = await asyncio.to_thread(_fetch_pollinations_fallback, en_prompt, ar)
-    if pol_bytes:
-        print(f"[صور-AI] تم الإنشاء بنجاح عبر {pol_mdl} ({len(pol_bytes)} bytes)")
-        return pol_bytes, pol_mdl, None
-    if pol_err:
-        errors.append(pol_err[:90])
+    # 3) احتياط Pollinations فقط عند توفر مفتاح POLLINATIONS_API_KEY
+    if os.getenv("POLLINATIONS_API_KEY", "").strip():
+        pol_bytes, pol_mdl, pol_err = await asyncio.to_thread(_fetch_pollinations_fallback, en_prompt, ar)
+        if pol_bytes:
+            print(f"[صور-AI] تم الإنشاء بنجاح عبر {pol_mdl} ({len(pol_bytes)} bytes)")
+            return pol_bytes, pol_mdl, None
+        if pol_err:
+            errors.append(pol_err[:90])
 
     # 4) احتياط AI Horde المجاني (512px بدون أي مفتاح أو Kudos)
     horde_bytes, horde_mdl, horde_err = await asyncio.to_thread(_fetch_aihorde_fallback, en_prompt, ar)
@@ -1797,6 +1858,7 @@ class VoiceSession:
         self.allow_greeting_audio: bool = False
         self.allow_music_reply: bool = False
         self.is_fetching_music: bool = False
+        self.is_generating_image: bool = False
         self._last_music_stopped_at: float = 0.0
         self.panel_message: discord.Message | None = None
         self.panel_view: "ControlPanelView | None" = None
@@ -2278,15 +2340,11 @@ class VoiceSession:
             f"لا تكرر أياً من هذه الأغاني: ({avoid}). "
             "اكتب اسم الفنان واسم الأغنية فقط في سطر واحد بدون أي شرح أو علامات ترقيم أو أرقام."
         )
-        client = CLIENTS[API_VERSIONS[0]]
-        for mdl in ("gemini-2.5-flash", "gemini-2.0-flash"):
-            try:
-                resp = await client.aio.models.generate_content(model=mdl, contents=prompt)
-                txt = (getattr(resp, "text", None) or "").strip().splitlines()[0].strip(" -*\"'•")
-                if txt and len(txt) >= 3:
-                    return txt[:100]
-            except Exception as e:
-                print(f"[راديو-AI] {mdl} err:", repr(e)[:120])
+        txt = await _generate_text_fast(prompt)
+        if txt:
+            line = txt.splitlines()[0].strip(" -*\"'•")
+            if line and len(line) >= 3:
+                return line[:100]
         return None
 
     async def _on_song_finished(self):
@@ -2646,7 +2704,7 @@ class VoiceSession:
                 raise _ConvoClosed()
             if not self._wake_active() or not self.convo_open:
                 continue
-            if self.vc.is_playing() or self.is_fetching_music:
+            if self.vc.is_playing() or self.is_fetching_music or self.is_generating_image:
                 self.touch_activity()
                 continue
             if time.monotonic() - self.last_activity >= self.convo_timeout:
@@ -3047,7 +3105,11 @@ class VoiceSession:
             if self.beeps_enabled:
                 self._play_audio(CMD_BEEP)
             self.set_status(f"🎨 جاري إنشاء الصورة بالذكاء الاصطناعي: {prompt[:70]}...")
-            img_bytes, mdl_used, err = await _generate_ai_image(prompt, aspect_ratio=ar)
+            self.is_generating_image = True
+            try:
+                img_bytes, mdl_used, err = await _generate_ai_image(prompt, aspect_ratio=ar)
+            finally:
+                self.is_generating_image = False
             if not img_bytes:
                 self.set_status(f"❌ تعذّر إنشاء الصورة: {(err or '')[:100]}")
                 return {"status": "error", "reason": err or "فشل إنشاء الصورة"}
@@ -3071,21 +3133,17 @@ class VoiceSession:
             "- إذا نعم: اكتب المعلومة فقط في سطر واحد مختصر وواضح (مثال: اسمه الحقيقي جبار الشمري).\n"
             "- إذا لا توجد معلومة شخصية للحفظ (مجرد سلام أو سؤال عادي أو أمر أغنية): اكتب NONE فقط."
         )
-        client = CLIENTS[API_VERSIONS[0]]
-        for mdl in ("gemini-2.5-flash", "gemini-2.0-flash"):
-            try:
-                resp = await client.aio.models.generate_content(model=mdl, contents=prompt)
-                fact = (getattr(resp, "text", None) or "").strip().splitlines()[0].strip(" -*\"'•")
-                if not fact or fact.upper() == "NONE" or "NONE" in fact.upper() or len(fact) < 3:
-                    return
-                remember_fact(guild_id, speaker_name or "مستخدم", fact[:140], user_id=uid)
-                self.set_status(f"🧠 حفظت بالذاكرة عن **{speaker_name or 'المتحدث'}**: {fact[:80]}")
-                print(f"[ذاكرة-AI] حفظ تلقائي عن {speaker_name} (uid={uid}): {fact}")
-                if self._live_session is not None:
-                    await self._notify_speaker_to_ai(self._live_session, force=True)
-                return
-            except Exception as e:
-                print(f"[ذاكرة-AI] {mdl} err:", repr(e)[:120])
+        raw = await _generate_text_fast(prompt)
+        if not raw:
+            return
+        fact = raw.splitlines()[0].strip(" -*\"'•")
+        if not fact or fact.upper() == "NONE" or "NONE" in fact.upper() or len(fact) < 3:
+            return
+        remember_fact(guild_id, speaker_name or "مستخدم", fact[:140], user_id=uid)
+        self.set_status(f"🧠 حفظت بالذاكرة عن **{speaker_name or 'المتحدث'}**: {fact[:80]}")
+        print(f"[ذاكرة-AI] حفظ تلقائي عن {speaker_name} (uid={uid}): {fact}")
+        if self._live_session is not None:
+            await self._notify_speaker_to_ai(self._live_session, force=True)
 
     async def recv_loop(self, session):
         while True:
