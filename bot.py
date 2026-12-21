@@ -1457,6 +1457,9 @@ class VoiceSession:
         self.autoplay: bool = bool(cfg.get("autoplay", False))
         self._empty_since: float | None = None
         self._live_session = None
+        self._sink: GeminiSink | None = None
+        self._move_lock = asyncio.Lock()
+        self._last_moved_ch_id: int | None = getattr(getattr(vc, "channel", None), "id", None)
         self.scores: dict[str, int] = {}
         self.active_timers: list[asyncio.Task] = []
         self.convo_open: bool = False
@@ -2040,6 +2043,75 @@ class VoiceSession:
                 return
             await asyncio.sleep(0.1)
 
+    async def on_channel_moved(self, new_channel):
+        """إعادة تهيئة الاستماع و DAVE واللوحة وسياق الروم تلقائياً عند انتقال البوت لروم صوتي آخر."""
+        if new_channel is None:
+            return
+        async with self._move_lock:
+            if self._last_moved_ch_id == new_channel.id:
+                return
+            self._last_moved_ch_id = new_channel.id
+            print(f"[انتقال روم] البوت انتقل إلى روم جديد: {new_channel.name} ({new_channel.id}) -> إعادة تهيئة الصوت والاستماع...")
+            await asyncio.sleep(0.6)
+            if not self.vc.is_connected():
+                return
+            await self._wait_dave_ready(3.0)
+            # إعادة ربط مستمع الصوت (DAVE + voice_recv) بالروم الجديد
+            try:
+                if hasattr(self.vc, "is_listening") and self.vc.is_listening():
+                    self.vc.stop_listening()
+            except Exception as e:
+                print("[انتقال روم] stop_listening err:", repr(e))
+            try:
+                loop = asyncio.get_running_loop()
+                self._sink = GeminiSink(loop, self.queue, self.owner_id, self)
+                if voice_recv_dave and hasattr(voice_recv_dave, "listen"):
+                    await voice_recv_dave.listen(self.vc, self._sink)
+                else:
+                    self.vc.listen(self._sink)
+                print(f"[انتقال روم] تم تفعيل الاستماع بالروم الجديد: {new_channel.name}")
+            except Exception as e:
+                print("[انتقال روم] re-listen err:", repr(e))
+            # استئناف مشغل الصوت إذا كانت هناك أغنية شغّالة
+            if self.player.is_playing_music() and not self.vc.is_playing() and self._ensure_dave_ready():
+                try:
+                    self.vc.play(self.player)
+                except Exception as e:
+                    print("[انتقال روم] replay err:", repr(e))
+            # تصفير حالة المتحدثين القديمة وتحديث السياق
+            with self.speaker_lock:
+                self.recent_speakers.clear()
+            self.active_users.clear()
+            self._last_ai_speaker_uid = None
+            self._empty_since = None
+            self.last_status_msg = f"🔀 تم الانتقال إلى روم **{new_channel.name}** — جاهز للاستماع"
+            # نقل رسالة اللوحة الواحدة للروم الجديد
+            if hasattr(new_channel, "send") and self.guild_id is not None:
+                old_msg = self.panel_message
+                try:
+                    new_view = ControlPanelView(self.guild_id)
+                    new_emb = new_view.build_embed()
+                    new_msg = await new_channel.send(embed=new_emb, view=new_view)
+                    self.panel_message = new_msg
+                    self.panel_view = new_view
+                    if old_msg is not None:
+                        try:
+                            moved_emb = discord.Embed(
+                                title=f"🔀 {self.wake_word} — تم الانتقال",
+                                description=f"انتقل البوت ولوحة التحكم إلى روم **{new_channel.name}**.",
+                                color=discord.Color.blurple(),
+                            )
+                            await old_msg.edit(embed=moved_emb, view=None)
+                        except Exception:
+                            pass
+                except Exception as e:
+                    print("[انتقال روم] panel move err:", repr(e))
+                    self.schedule_panel_refresh()
+            else:
+                self.schedule_panel_refresh()
+            # إعادة اتصال سريعة بـ Gemini Live لتحديث اسم الروم وأعضائه الجدد
+            self.reconnect_requested = True
+
     def get_room_info_dict(self) -> dict:
         ch = getattr(self.vc, "channel", None)
         guild = getattr(self.vc, "guild", None)
@@ -2081,6 +2153,7 @@ class VoiceSession:
         print("[room]", self._room_context_text())
         print("[2] playback will start when Gemini speaks")
         sink = GeminiSink(loop, self.queue, self.owner_id, self)
+        self._sink = sink
         if voice_recv_dave and hasattr(voice_recv_dave, "listen"):
             await voice_recv_dave.listen(self.vc, sink)
         else:
@@ -2775,7 +2848,7 @@ class Bot(discord.Client):
         print(f"[سيرفر] Removed from {guild.name} ({guild.id})")
 
     async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
-        # إذا تم فصل البوت نفسه يدوياً من الروم الصوتي: ننظف جلسته حتى يگدر يرجع يصعد فوراً
+        # إذا تم فصل البوت نفسه أو نقله لروم صوتي آخر
         if self.user and member.id == self.user.id:
             if before.channel is not None and after.channel is None:
                 sess = self.session_objs.pop(member.guild.id, None)
@@ -2786,6 +2859,10 @@ class Bot(discord.Client):
                 if task and not task.done():
                     task.cancel()
                 print(f"[فصل] تم فصل البوت من روم {before.channel.name} في سيرفر {member.guild.name}")
+            elif after.channel is not None and before.channel != after.channel:
+                sess = self.session_objs.get(member.guild.id)
+                if sess:
+                    asyncio.create_task(sess.on_channel_moved(after.channel))
             return
         if member.bot:
             return
