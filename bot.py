@@ -306,10 +306,13 @@ def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, w
         "10) play_youtube: اذا طلبوا منك تشغيل أغنية أو فيديو من يوتيوب (مثل: شغل، شغلي، حط أغنية، اسمعني، شغل فيديو). لا تغني بدالها، شغّلها بالأداة فوراً. "
         "11) stop_youtube: اذا طلبوا منك توقف الأغنية أو تطفيها أو تسكت الموسيقى (مثل: وقف الأغنية، طفي الأغنية، اوقف الموسيقى، ستوب). "
         "وعندك أيضاً بحث جوجل المباشر للأخبار والطقس والمباريات والمعلومات الحديثة. "
-        "مهم جداً — التعرّف على المتحدث: "
-        "كل ما يناديك شخص بالروم راح توصلك ملاحظة بصيغة [المتحدث الآن: الاسم | الصفة | الذاكرة]. "
-        "هذا هو الشخص الحقيقي اللي دا يحجي وياك هسه! "
-        "تعرّف عليه بذكاء وخاطبه باسمه بشكل طبيعي وعفوي (مثلاً: هلا فلان، تدلل فلان)، واستفد من صفته أو المعلومات المحفوظة عنه بذاكرتك بدون ما تقرأ النص اللي بين الأقواس المربعة بصوت عالي. "
+        "مهم جداً — التعرّف الذكي على المتحدثين والأصوات: "
+        "قبل كل جملة تسمعها بالروم راح توصلك ملاحظة بصيغة [المتحدث الآن: الاسم | الصفة | نبرة الصوت | الذاكرة]. "
+        "هذا هو الشخص الحقيقي اللي دا يحجي وياك الآن! "
+        "1) اعرف دائماً منو دا يحجي وياك وخاطبه باسمه بعفوية (مثلاً: هلا فلان، تدلل فلان)، وإذا سألك (منو أني؟) جاوبه فوراً باسمه وصفته والذاكرة المحفوظة عنه. "
+        "2) إذا أكثر من شخص بالروم يحجون، ميّز بينهم بذكاء حسب [المتحدث الآن] ولا تخلط بينهم. "
+        "3) إذا شخص گلك معلومة عن نفسه (اسمه، لقبه، لعبته المفضلة، محافظته)، احفظها تلقائياً بأداة remember_user حتى تتذكرها دائماً. "
+        "4) لا تقرأ النص اللي بين الأقواس المربعة بصوت عالي أبداً. "
         "مهم جداً — التمييز بين اليوتيوب وكلام البشر: "
         "ميّز بذكاء بين كلام الشخص الحقيقي وبين صوت الأغاني أو اليوتيوب أو الفيديوهات اللي تشتغل بالخلفية أو بالروم. "
         "اذا سمعت غناء أو كلمات أغنية أو صوت فيديو/يوتيوب يشتغل من مايك أحد أو بالخلفية، لا ترد عليه أبداً ولا تعامله كسؤال موجّه الك. "
@@ -436,6 +439,15 @@ def _detect_pause_resume(text: str) -> str | None:
     if any(k in t for k in ("كمل الاغنيه", "استئناف", "استأنف", "رجع الاغنيه", "كملها", "شغلها", "resume")):
         return "resume"
     return None
+
+
+def _matches_play_trigger(text: str) -> bool:
+    """التحقق من وجود أمر تشغيل حقيقي من شخص (حتى لا تغيّر كلمات الأغنية المسربة الأغنية)."""
+    if not text:
+        return False
+    t = _norm_ar(text)
+    triggers = ("شغل", "حط اغنيه", "حطلي", "اسمعني", "سمعني", "غير الاغنيه", "بدل الاغنيه", "اريد اغنيه", "play")
+    return any(k in t for k in triggers)
 
 
 def _detect_voice_switch(text: str) -> str | None:
@@ -676,7 +688,11 @@ class PlaybackSource(discord.AudioSource):
         self.yt_title: str = ""
         self.music_volume: float = 0.60
         self.paused: bool = False
+        self.duck_until: float = 0.0
         self._music_gen: int = 0
+
+    def duck_for_human(self, seconds: float = 1.4):
+        self.duck_until = max(self.duck_until, time.monotonic() + seconds)
 
     def push(self, pcm24k: bytes):
         pcm24k = pcm24k[: len(pcm24k) // 2 * 2]
@@ -897,7 +913,8 @@ class PlaybackSource(discord.AudioSource):
             return voice_chunk
 
         if music_chunk is not None:
-            m = np.frombuffer(music_chunk, dtype=np.int16).astype(np.float32) * self.music_volume
+            eff_vol = self.music_volume * (0.28 if time.monotonic() < self.duck_until else 1.0)
+            m = np.frombuffer(music_chunk, dtype=np.int16).astype(np.float32) * eff_vol
             return np.clip(m, -32768, 32767).astype(np.int16).tobytes()
 
         with self.lock:
@@ -1209,8 +1226,16 @@ class GeminiSink(voice_recv.AudioSink):
         mono = a[: a.size // 2 * 2].reshape(-1, 2).astype(np.float32).mean(axis=1)
         mono = mono[: mono.size // 3 * 3].reshape(-1, 3).mean(axis=1)  # 48k -> 16k
         energy = float(np.abs(mono).mean())
-        if energy > 150.0:
-            self.voice_session.note_speaker(user, energy)
+        zcr = float(np.mean(np.abs(np.diff(np.signbit(mono))))) if mono.size > 2 else 0.0
+        music_active = self.voice_session.player.is_playing_music() and not self.voice_session.player.paused
+        if music_active:
+            # بوابة ذكية للتمييز بين صوت الشخص الحقيقي وتسريب/صدى الأغنية من المايك
+            if energy < 420.0:
+                return
+            self.voice_session.player.duck_for_human(1.4)
+            self.voice_session.note_speaker(user, energy, zcr)
+        elif energy > 150.0:
+            self.voice_session.note_speaker(user, energy, zcr)
             if self.voice_session.convo_open and (
                 not self.voice_session.active_users or user.id in self.voice_session.active_users
             ):
@@ -1258,6 +1283,7 @@ class VoiceSession:
         self._panel_lock = asyncio.Lock()
         self._last_ai_speaker_uid: int | None = None
         self._last_ai_speaker_at: float = 0.0
+        self.voice_profiles: dict[int, dict] = {}
         self.pending_audio: list[bytes] = []
         self.recent_input_text: str = ""
         self.recent_speakers: list[tuple[float, int, str, float]] = []
@@ -1425,7 +1451,7 @@ class VoiceSession:
                 t.cancel()
         self.active_timers.clear()
 
-    def note_speaker(self, user, energy: float = 200.0):
+    def note_speaker(self, user, energy: float = 200.0, zcr: float = 0.0):
         if self.only_owner and not self._is_controller(user.id):
             return
         now = time.monotonic()
@@ -1437,6 +1463,14 @@ class VoiceSession:
             cutoff = now - 2.5
             if len(self.recent_speakers) > 200:
                 self.recent_speakers = [x for x in self.recent_speakers if x[0] >= cutoff]
+            prof = self.voice_profiles.get(user.id)
+            if prof is None:
+                self.voice_profiles[user.id] = {"name": name, "energy": energy, "zcr": zcr, "samples": 1}
+            else:
+                prof["name"] = name
+                prof["energy"] = prof["energy"] * 0.85 + energy * 0.15
+                prof["zcr"] = prof["zcr"] * 0.85 + zcr * 0.15
+                prof["samples"] += 1
 
     def _pick_caller(self) -> tuple[int | None, str]:
         now = time.monotonic()
@@ -1464,6 +1498,15 @@ class VoiceSession:
             role = "المطور وصاحب البوت"
         elif uid == self.owner_id:
             role = "الشخص اللي صعّدك للروم"
+        tone_txt = ""
+        if uid is not None and uid in self.voice_profiles:
+            e = self.voice_profiles[uid].get("energy", 0.0)
+            if e >= 900.0:
+                tone_txt = " | نبرة الصوت: عالي ومتحمس"
+            elif e >= 350.0:
+                tone_txt = " | نبرة الصوت: طبيعي وواضح"
+            else:
+                tone_txt = " | نبرة الصوت: هادئ"
         mem_txt = ""
         guild = getattr(self.vc, "guild", None)
         if guild:
@@ -1476,8 +1519,8 @@ class VoiceSession:
                         notes = v
                         break
             if notes:
-                mem_txt = " | معلومات محفوظة عنه: " + "، ".join(notes[:5])
-        return f"[المتحدث الآن: {name} | الصفة: {role}{mem_txt}]"
+                mem_txt = " | الذاكرة: " + "، ".join(notes[:5])
+        return f"[المتحدث الآن: {name} | الصفة: {role}{tone_txt}{mem_txt}]"
 
     async def _notify_speaker_to_ai(self, session, force: bool = False):
         uid, name = self._pick_caller()
@@ -1845,6 +1888,9 @@ class VoiceSession:
         while True:
             try:
                 chunk = await asyncio.wait_for(self.queue.get(), timeout=0.02)
+                # إرسال هوية المتحدث وبصمة صوته للذكاء الاصطناعي فوراً قبل/أثناء بداية كلامه
+                if ended or (self.last_speaker_id is not None and self.last_speaker_id != self._last_ai_speaker_uid):
+                    await self._notify_speaker_to_ai(session, force=(self.last_speaker_id != self._last_ai_speaker_uid))
                 last_audio = time.monotonic()
                 ended = False
                 await session.send_realtime_input(
@@ -1868,6 +1914,10 @@ class VoiceSession:
         name = fc.name
         guild = getattr(self.vc, "guild", None)
         caller_uid, caller_name = self._pick_caller()
+
+        # أثناء تشغيل الأغنية: نمنع أي أداة غير أدوات الأغاني حتى ما تتأثر بكلمات الأغنية
+        if self.player.is_playing_music() and name not in ("play_youtube", "stop_youtube"):
+            return {"status": "ignored", "instruction": "لا تتكلم لأن هناك أغنية مشغّلة حالياً."}
 
         if name == "leave_voice_channel":
             if not self.wake_word or self.convo_open or _matches_wake(self.recent_input_text, self.wake_word):
@@ -1950,6 +2000,10 @@ class VoiceSession:
             return self.apply_settings_update(args, caller_uid=caller_uid)
 
         if name == "play_youtube":
+            # أثناء تشغيل أغنية: نتحقق إن الطلب فعلاً أمر تشغيل من شخص وليس كلمات أغنية مسرّبة
+            if self.player.is_playing_music() and not _matches_play_trigger(self.recent_input_text):
+                print(f"[تمييز] تجاهلت تشغيل عشوائي أثناء الأغنية | النص: {self.recent_input_text!r}")
+                return {"status": "ignored", "instruction": "تجاهل ولا تتكلم لأن الصوت كان من الأغنية."}
             query = str(args.get("query", "")).strip()
             if not query:
                 return {"status": "error", "reason": "اسم الأغنية أو الرابط فارغ"}
