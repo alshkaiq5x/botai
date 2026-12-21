@@ -584,10 +584,11 @@ _IMG_CANDIDATES = [
 IMAGE_GEN_MODELS = list(dict.fromkeys(m for m in _IMG_CANDIDATES if m))
 _DISCOVERED_IMG_MODELS: list[str] | None = None
 _DISCOVERED_TEXT_MODELS: list[str] | None = None
+_WORKING_TEXT_MODEL: str | None = None
 
 
 def _discover_gemini_text_models() -> list[str]:
-    """اكتشاف أحدث نماذج Gemini النصية السريعة المتاحة فعلياً على المفتاح (تجنّباً لأخطاء 404 للنماذج القديمة)."""
+    """اكتشاف أحدث نماذج Gemini النصية السريعة المتاحة فعلياً على المفتاح (تجنّباً لأخطاء 404/429)."""
     global _DISCOVERED_TEXT_MODELS
     if _DISCOVERED_TEXT_MODELS is not None:
         return _DISCOVERED_TEXT_MODELS
@@ -599,36 +600,41 @@ def _discover_gemini_text_models() -> list[str]:
             low = mname.lower()
             if not mname or "gemini" not in low:
                 continue
-            if any(x in low for x in ("image", "imagen", "live", "tts", "audio", "embed", "veo", "robotics", "computer", "deep-research")):
+            if any(x in low for x in ("image", "imagen", "live", "tts", "audio", "embed", "veo", "robotics", "computer", "deep-research", "omni")):
                 continue
             methods = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
             if methods and not any("generateContent" in str(x) or "generate_content" in str(x) for x in methods):
                 continue
-            if "flash" in low:
+            if "flash-lite" in low or "flash" in low:
                 preferred.append(mname)
             else:
                 fallback.append(mname)
     except Exception as e:
         print("[نص-Gemini] list models err:", repr(e)[:120])
-    # نرتب الأحدث أولاً (مثلاً gemini-3.x قبل gemini-2.x)
-    preferred.sort(reverse=True)
+    # نرتّب flash-lite والنماذج المستقرة أولاً لتجنب 503/429
+    preferred.sort(key=lambda s: (0 if "lite" in s.lower() else 1, s), reverse=False)
     fallback.sort(reverse=True)
     found = list(dict.fromkeys(preferred + fallback))
     if not found:
-        found = ["gemini-3.1-flash-lite", "gemini-3-flash", "gemini-2.5-flash-lite"]
-    _DISCOVERED_TEXT_MODELS = found[:6]
+        found = ["gemini-3.5-flash-lite", "gemini-3.6-flash"]
+    _DISCOVERED_TEXT_MODELS = found[:8]
     print(f"[نص-Gemini] النماذج النصية المتاحة: {_DISCOVERED_TEXT_MODELS}")
     return _DISCOVERED_TEXT_MODELS
 
 
 async def _generate_text_fast(prompt: str) -> str | None:
-    """توليد نص سريع بأحدث نموذج Gemini متاح فعلياً على حسابك."""
+    """توليد نص سريع بأحدث نموذج Gemini متاح فعلياً مع تذكّر آخر نموذج ناجح للسرعة الفورية."""
+    global _WORKING_TEXT_MODEL
     models = await asyncio.to_thread(_discover_gemini_text_models)
-    for mdl in models:
+    order = [_WORKING_TEXT_MODEL] + [m for m in models if m != _WORKING_TEXT_MODEL] if _WORKING_TEXT_MODEL else models
+    for mdl in order:
+        if not mdl:
+            continue
         try:
             resp = await IMAGE_CLIENT.aio.models.generate_content(model=mdl, contents=prompt)
             txt = (getattr(resp, "text", None) or "").strip()
             if txt:
+                _WORKING_TEXT_MODEL = mdl
                 return txt
         except Exception as e:
             print(f"[نص-Gemini] {mdl} err:", repr(e)[:120])
