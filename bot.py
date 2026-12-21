@@ -1219,6 +1219,7 @@ class VoiceSession:
         self._last_music_stopped_at: float = 0.0
         self.panel_message: discord.Message | None = None
         self.panel_view: "ControlPanelView | None" = None
+        self.last_status_msg: str = "🟢 جاهز للاستماع..."
         self._panel_lock = asyncio.Lock()
         self._last_ai_speaker_uid: int | None = None
         self._last_ai_speaker_at: float = 0.0
@@ -1354,6 +1355,11 @@ class VoiceSession:
         return {"updated": updates, "denied": denied, "current_settings": saved}
 
     async def _send_text_chat(self, text: str) -> bool:
+        # تعديل نفس الرسالة الواحدة بالروم بدل إرسال رسائل متكررة
+        if self.panel_message and self.panel_view:
+            self.last_status_msg = text[:500]
+            await self.refresh_panel()
+            return True
         targets = [getattr(self.vc, "channel", None), self.text_channel]
         for ch in targets:
             if ch is not None and hasattr(ch, "send"):
@@ -1501,6 +1507,10 @@ class VoiceSession:
             return self.turn_woke
         return True
 
+    def set_status(self, text: str):
+        self.last_status_msg = text[:500]
+        self.schedule_panel_refresh()
+
     def schedule_panel_refresh(self):
         if not self.panel_message or not self.panel_view:
             return
@@ -1534,6 +1544,7 @@ class VoiceSession:
         # نغمة تنفيذ الأمر فوراً قبل جلب الأغنية حتى يعرف المستخدم إنه استجاب
         if self.beeps_enabled:
             self._play_audio(CMD_BEEP)
+        self.set_status(f"🔍 جاري جلب الأغنية: {query[:60]}...")
         self.is_fetching_music = True
         try:
             stream_url, title, hdrs, err = await asyncio.to_thread(_extract_youtube_audio, query)
@@ -1541,6 +1552,7 @@ class VoiceSession:
             self.is_fetching_music = False
         if err or not stream_url:
             print(f"[يوتيوب] خطأ: {err}")
+            self.set_status(f"❌ تعذّر تشغيل الأغنية: {err[:120]}")
             return False, err or "فشل البحث في يوتيوب"
         if hdrs.get("_local_file"):
             _cache_put_music(_norm_ar(query.strip()), hdrs["_local_file"], title or query)
@@ -1555,7 +1567,7 @@ class VoiceSession:
             if not self.vc.is_playing() and self._ensure_dave_ready():
                 self.vc.play(self.player)
             print(f"[يوتيوب] جاري تشغيل: {title}")
-            self.schedule_panel_refresh()
+            self.set_status(f"🎵 جاري تشغيل: {(title or query)[:80]}")
             return True, title or query
         except Exception as e:
             print(f"[يوتيوب] خطأ تشغيل: {e!r}")
@@ -1571,7 +1583,7 @@ class VoiceSession:
             if self.beeps_enabled:
                 self._play_audio(CLOSE_BEEP)
             print("[يوتيوب] تم إيقاف الأغنية")
-            self.schedule_panel_refresh()
+            self.set_status("⏹️ تم إيقاف الأغنية")
         return was_playing
 
     def _flush_pending(self):
@@ -1989,8 +2001,13 @@ class VoiceSession:
             if self.beeps_enabled:
                 self._play_audio(CMD_BEEP)
             self.allow_music_reply = True
-            self.schedule_panel_refresh()
             vol_pct = int(self.player.music_volume * 100)
+            if action == "pause":
+                self.set_status("⏸️ تم إيقاف الأغنية مؤقتاً")
+            elif action == "resume":
+                self.set_status("▶️ تم استئناف الأغنية")
+            else:
+                self.set_status(f"🔊 تم تعديل صوت الأغاني إلى {vol_pct}%")
             print(f"[موسيقى-AI] action={action} vol={vol_pct}% paused={self.player.paused}")
             return {"status": "ok", "action": action, "volume_percent": vol_pct, "instruction": "تأكيد قصير جداً من كلمة أو كلمتين."}
 
@@ -2191,7 +2208,9 @@ class ControlPanelView(discord.ui.View):
         emb.add_field(name="🎭 الشخصية / الصوت", value=f"**{wake_word}** (`{voice}`)", inline=True)
         emb.add_field(name="👥 وضع الرد", value="👑 المطور فقط" if only_owner else "👥 الجميع", inline=True)
         emb.add_field(name="🎙️ نظام النداء", value="🔒 بالاسم فقط" if wake_mode else "🔓 مفتوح", inline=True)
-        emb.set_footer(text="🔒 التحكم بالأزرار للمطور أو الشخص اللي صعّد البوت فقط • تتحدث تلقائياً")
+        status_txt = sess.last_status_msg if sess else "🟢 جاهز..."
+        emb.add_field(name="💬 آخر رسالة / تحديث", value=status_txt, inline=False)
+        emb.set_footer(text="🔒 رسالة واحدة تتحدّث تلقائياً مع كل أمر • التحكم للمطور أو اللي صعّد البوت")
         return emb
 
     async def _check_auth(self, interaction: discord.Interaction) -> VoiceSession | None:
@@ -2313,15 +2332,16 @@ async def join(interaction: discord.Interaction):
         return await interaction.response.send_message("ادخل روم صوتي اول.", ephemeral=True)
     if interaction.guild.voice_client:
         return await interaction.response.send_message("انا موجود بروم هسه.", ephemeral=True)
-    await interaction.response.defer()
+    await interaction.response.defer(ephemeral=True)
     vch = interaction.user.voice.channel
     vc = await vch.connect(cls=voice_recv.VoiceRecvClient)
     session = VoiceSession(vc, interaction.user.id, text_channel=interaction.channel)
+    session.last_status_msg = f"🟢 دخلت الروم — ناديني بـ **{session.wake_word}**"
     bot.session_objs[interaction.guild.id] = session
     bot.sessions[interaction.guild.id] = asyncio.create_task(session.run())
     view = ControlPanelView(interaction.guild.id)
     emb = view.build_embed()
-    # تفتح لوحة التحكم تلقائياً فقط عند تشغيل البوت بالروم وتُحفظ للتحديث الفوري
+    # رسالة واحدة فقط بالروم وتتعدّل تلقائياً مع كل الرسائل والأوامر
     panel_msg = None
     try:
         if hasattr(vch, "send"):
@@ -2331,9 +2351,9 @@ async def join(interaction: discord.Interaction):
     if panel_msg is not None:
         session.panel_message = panel_msg
         session.panel_view = view
-        await interaction.followup.send(f"🟢 دخلت الروم **{vch.name}** وفتحت لوحة التحكم داخل شات الروم 🎛️")
+        await interaction.followup.send(f"🟢 تم فتح لوحة التحكم في روم **{vch.name}**.", ephemeral=True)
     else:
-        panel_msg = await interaction.followup.send(f"🟢 ناديني بـ **{session.wake_word}** وأنا أرد عليك 🎙️", embed=emb, view=view, wait=True)
+        panel_msg = await interaction.followup.send(embed=emb, view=view, wait=True)
         session.panel_message = panel_msg
         session.panel_view = view
 
