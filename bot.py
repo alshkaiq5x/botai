@@ -130,11 +130,37 @@ VOICE_STYLES = {
     "جدي": "جاوب بلهجة عراقية محترمة ورزينة ومباشرة بدون مزاح.",
 }
 
-_data_dir = Path(os.getenv("DATA_DIR", "/data" if os.path.isdir("/data") else "."))
+_railway_vol = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+_default_data = _railway_vol or ("/data" if os.path.isdir("/data") else str(Path(__file__).resolve().parent / "data"))
+_data_dir = Path(os.getenv("DATA_DIR", "").strip() or _default_data)
+MUSIC_CACHE_DIR = _data_dir / "music_cache"
 MEMORY_FILE = _data_dir / "memory.json"
 SETTINGS_FILE = _data_dir / "settings.json"
 _MEMORY_LOCK = threading.Lock()
 _SETTINGS_LOCK = threading.Lock()
+
+
+def _init_data_storage():
+    """تهيئة مجلد data بالكامل للتخزين الموحّد (الذاكرة، الإعدادات، وكاش الأغاني)."""
+    try:
+        _data_dir.mkdir(parents=True, exist_ok=True)
+        MUSIC_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        if not MEMORY_FILE.exists():
+            MEMORY_FILE.write_text("{}", encoding="utf-8")
+        if not SETTINGS_FILE.exists():
+            SETTINGS_FILE.write_text("{}", encoding="utf-8")
+        # تنظيف ملفات الصوت القديمة المتبقية من تشغيل سابق حتى ما يمتلي مجلد data
+        for f in MUSIC_CACHE_DIR.glob("bot_*"):
+            try:
+                f.unlink()
+            except Exception:
+                pass
+        print(f"[storage] DATA_DIR active -> {_data_dir.resolve()}")
+    except Exception as e:
+        print(f"[storage] init error ({_data_dir}):", repr(e))
+
+
+_init_data_storage()
 
 DEFAULT_SETTINGS = {
     "voice": VOICE,
@@ -1143,7 +1169,8 @@ def _extract_via_pytubefix(query: str) -> tuple[str | None, str | None, dict, st
                 return None, None, {}, "لم يتم العثور على نتائج في يوتيوب"
             url = sr.videos[0].watch_url
         last = "فشل استخراج الصوت من يوتيوب"
-        out_dir = "/tmp" if os.path.isdir("/tmp") else "."
+        MUSIC_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        out_dir = str(MUSIC_CACHE_DIR)
         for client in ("WEB", "ANDROID_VR", "MWEB", "TV"):
             try:
                 yt = YouTube(url, client)
@@ -1177,7 +1204,8 @@ def _ytdlp_fast_stream(ydl_opts: dict, target: str) -> tuple[str | None, str | N
 def _ytdlp_download_local(ydl_opts: dict, target: str) -> tuple[str | None, str | None]:
     """تحميل الصوت عبر yt-dlp لملف مؤقت محلي (يتفادى 403 ومشاكل pipe:0 مع m4a نهائياً)."""
     import yt_dlp
-    out_dir = "/tmp" if os.path.isdir("/tmp") else "."
+    MUSIC_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir = str(MUSIC_CACHE_DIR)
     prefix = f"bot_dlp_{int(time.time() * 1000)}"
     opts = dict(ydl_opts)
     opts["outtmpl"] = os.path.join(out_dir, prefix + ".%(ext)s")
@@ -3232,7 +3260,11 @@ async def bot_stats(interaction: discord.Interaction):
         len(v) for k, v in mem_data.items() if k not in ("_users", "_history") and isinstance(v, dict)
     )
     music_active = sum(1 for s in bot.session_objs.values() if s.player.is_playing_music())
-    storage_status = "✅ دائم (`/data`)" if str(_data_dir) == "/data" else f"⚠️ مؤقت (`{_data_dir}`)"
+    storage_status = (
+        f"✅ دائم — Railway Volume (`{_data_dir}`)"
+        if _railway_vol
+        else f"⚠️ مؤقت (`{_data_dir}`) — اربط Volume على `/data` في Railway"
+    )
 
     active_lines = []
     for gid, s in list(bot.session_objs.items())[:10]:
