@@ -585,6 +585,7 @@ IMAGE_GEN_MODELS = list(dict.fromkeys(m for m in _IMG_CANDIDATES if m))
 _DISCOVERED_IMG_MODELS: list[str] | None = None
 _DISCOVERED_TEXT_MODELS: list[str] | None = None
 _WORKING_TEXT_MODEL: str | None = None
+_GEMINI_IMG_SKIP_UNTIL: float = 0.0
 
 
 def _discover_gemini_text_models() -> list[str]:
@@ -766,11 +767,14 @@ def _fetch_pollinations_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> t
 
 
 def _fetch_hf_flux(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
-    """إنشاء صور فائقة الدقة عبر Hugging Face (FLUX.1-schnell) عند توفر HF_TOKEN بإعدادات Railway."""
-    import urllib.request
+    """إنشاء صور فائقة الدقة عبر Hugging Face InferenceClient الرسمي (provider=auto -> FLUX.1-schnell)."""
     hf_token = os.getenv("HF_TOKEN", "").strip() or os.getenv("HUGGINGFACE_TOKEN", "").strip()
     if not hf_token:
         return None, None, None
+    try:
+        from huggingface_hub import InferenceClient
+    except ImportError:
+        return None, None, "huggingface_hub غير مثبتة"
     dims = {
         "1:1": (1024, 1024),
         "16:9": (1024, 576),
@@ -779,36 +783,67 @@ def _fetch_hf_flux(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | N
         "3:4": (768, 1024),
     }
     w, h = dims.get(aspect_ratio, (1024, 1024))
-    payload = json.dumps({"inputs": en_prompt[:500], "parameters": {"width": w, "height": h}}).encode("utf-8")
-    hdrs = {
-        "Authorization": f"Bearer {hf_token}",
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0",
-    }
-    models = [
-        ("https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell", "FLUX.1-schnell (HF)"),
-        ("https://router.huggingface.co/hf-inference/models/stabilityai/stable-diffusion-xl-base-1.0", "SDXL (HF)"),
-    ]
     last_err = None
-    for url, label in models:
+    attempts = [
+        ("auto", "black-forest-labs/FLUX.1-schnell", "FLUX.1-schnell (HF)"),
+        ("fal-ai", "black-forest-labs/FLUX.1-schnell", "FLUX.1-schnell (fal-ai)"),
+        ("nebius", "black-forest-labs/FLUX.1-schnell", "FLUX.1-schnell (nebius)"),
+        ("together", "black-forest-labs/FLUX.1-schnell", "FLUX.1-schnell (together)"),
+        ("nscale", "black-forest-labs/FLUX.1-schnell", "FLUX.1-schnell (nscale)"),
+    ]
+    for prov, mdl, label in attempts:
         try:
-            req = urllib.request.Request(url, data=payload, headers=hdrs, method="POST")
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                data = resp.read()
-                if data and len(data) > 2000:
-                    return data, label, None
+            client = InferenceClient(provider=prov, api_key=hf_token)
+            img = client.text_to_image(en_prompt[:450], model=mdl, width=w, height=h)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            data = buf.getvalue()
+            if data and len(data) > 2000:
+                return data, label, None
         except Exception as e:
             last_err = f"{label}: {e}"
-            print(f"[صور-AI] {last_err[:160]}")
+            print(f"[صور-AI] {last_err[:170]}")
     return None, None, last_err
 
 
+def _fetch_cf_flux(en_prompt: str) -> tuple[bytes | None, str | None, str | None]:
+    """بديل مجاني بالكامل بدون بطاقة عبر Cloudflare Workers AI (FLUX.1-schnell — 10,000 عملية مجانية يومياً)."""
+    import urllib.request
+    import base64
+    cf_acc = os.getenv("CF_ACCOUNT_ID", "").strip()
+    cf_tok = os.getenv("CF_API_TOKEN", "").strip()
+    if not cf_acc or not cf_tok:
+        return None, None, None
+    url = f"https://api.cloudflare.com/client/v4/accounts/{cf_acc}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+    payload = json.dumps({"prompt": en_prompt[:500], "num_steps": 6}).encode("utf-8")
+    hdrs = {
+        "Authorization": f"Bearer {cf_tok}",
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
+    }
+    try:
+        req = urllib.request.Request(url, data=payload, headers=hdrs, method="POST")
+        with urllib.request.urlopen(req, timeout=40) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            raw = resp.read()
+            if "json" in ctype:
+                j = json.loads(raw.decode("utf-8", errors="ignore"))
+                b64 = (j.get("result") or {}).get("image")
+                if b64:
+                    raw = base64.b64decode(b64)
+            if raw and len(raw) > 2000:
+                return raw, "FLUX.1-schnell (Cloudflare Free)", None
+            return None, None, "Cloudflare empty image"
+    except Exception as e:
+        print(f"[صور-AI] Cloudflare err: {e!r}"[:160])
+        return None, None, f"Cloudflare: {e}"
+
+
 def _fetch_aihorde_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
-    """احتياط مجاني مفتوح (AI Horde) بدون مفاتيح — يستخدم 512px للحساب المجاني لتفادي خطأ 403 Kudos."""
+    """بديل مجاني 100% بدون أي مفتاح أو حساب (AI Horde) مع تحسين جودة الرسم بـ karras و steps=22."""
     import urllib.request
     api_key = os.getenv("AIHORDE_API_KEY", "0000000000").strip() or "0000000000"
     is_anon = api_key == "0000000000"
-    # AI Horde يمنع 1024x1024 للمفتاح المجاني 0000000000 ويعطي 403، بينما 512x512 يعمل مجاناً 100%
     if is_anon:
         dims = {
             "1:1": (512, 512),
@@ -817,7 +852,7 @@ def _fetch_aihorde_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[
             "4:3": (512, 384),
             "3:4": (384, 512),
         }
-        steps = 16
+        steps = 22
     else:
         dims = {
             "1:1": (1024, 1024),
@@ -826,7 +861,7 @@ def _fetch_aihorde_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[
             "4:3": (1024, 768),
             "3:4": (768, 1024),
         }
-        steps = 20
+        steps = 24
     w, h = dims.get(aspect_ratio, (512, 512))
     headers = {
         "Content-Type": "application/json",
@@ -835,13 +870,15 @@ def _fetch_aihorde_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[
         "User-Agent": "Mozilla/5.0",
     }
     payload = json.dumps({
-        "prompt": f"{en_prompt[:420]} ### blurry, distorted, deformed, low quality, ugly, watermark, bad anatomy",
+        "prompt": f"{en_prompt[:420]} ### blurry, distorted, deformed, low quality, ugly, watermark, bad anatomy, extra fingers",
         "params": {
             "width": w,
             "height": h,
             "steps": steps,
             "n": 1,
             "cfg_scale": 7.5,
+            "karras": True,
+            "clip_skip": 2,
             "sampler_name": "k_euler_a",
         },
         "r2": True,
@@ -893,7 +930,8 @@ def _fetch_aihorde_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[
 
 
 async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
-    """توليد الصور أساساً عبر Gemini (gemini-2.5-flash-image / gemini-3-pro-image-preview) مع احتياط تلقائي."""
+    """توليد صور ذكي: Gemini (إذا مفعّل) -> HuggingFace FLUX المجاني -> Cloudflare FLUX المجاني -> AI Horde المجاني بدون مفاتيح."""
+    global _GEMINI_IMG_SKIP_UNTIL
     ar = aspect_ratio if aspect_ratio in ("1:1", "16:9", "9:16", "4:3", "3:4") else "1:1"
     en_prompt = await _enhance_image_prompt(prompt, force_english=True)
     gemini_prompt = f"{en_prompt}"
@@ -901,46 +939,54 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
         gemini_prompt = f"{en_prompt} (Original request: {prompt.strip()})"
     errors: list[str] = []
 
-    # 1) نماذج Gemini الأصلية للصور باستخدام العميل الافتراضي الرسمي IMAGE_CLIENT + اكتشاف تلقائي
-    gemini_models = await asyncio.to_thread(_discover_gemini_image_models)
-    for mdl in gemini_models:
-        for mods in (["IMAGE"], ["TEXT", "IMAGE"]):
-            try:
-                cfg_kwargs: dict = {"response_modalities": mods}
-                if hasattr(types, "ImageConfig"):
-                    try:
-                        cfg_kwargs["image_config"] = types.ImageConfig(aspect_ratio=ar)
-                    except Exception:
-                        pass
-                resp = await IMAGE_CLIENT.aio.models.generate_content(
-                    model=mdl,
-                    contents=gemini_prompt,
-                    config=types.GenerateContentConfig(**cfg_kwargs),
-                )
-                candidates = getattr(resp, "candidates", None) or []
-                for cand in candidates:
-                    content = getattr(cand, "content", None)
-                    parts = getattr(content, "parts", None) or []
-                    for part in parts:
-                        inline = getattr(part, "inline_data", None)
-                        if inline and getattr(inline, "data", None):
-                            raw = inline.data
-                            if isinstance(raw, str):
-                                import base64
-                                raw = base64.b64decode(raw)
-                            if raw and len(raw) > 500:
-                                print(f"[صور-Gemini] تم الإنشاء بنجاح عبر {mdl} ({len(raw)} bytes)")
-                                return raw, f"Gemini ({mdl})", None
-                break
-            except Exception as e:
-                err_txt = str(e)
-                print(f"[صور-Gemini] {mdl} ({mods}) err:", err_txt[:220])
-                if "404" in err_txt or "NOT_FOUND" in err_txt or "429" in err_txt or "RESOURCE_EXHAUSTED" in err_txt or "PERMISSION_DENIED" in err_txt:
-                    errors.append(f"{mdl}: {err_txt[:90]}")
+    # 1) نماذج Gemini (نتخطاها مؤقتاً ساعة كاملة إذا رجّعت 429 حتى لا تتكرر الأخطاء باللوق)
+    if time.monotonic() >= _GEMINI_IMG_SKIP_UNTIL:
+        gemini_models = await asyncio.to_thread(_discover_gemini_image_models)
+        all_429 = True
+        for mdl in gemini_models:
+            for mods in (["IMAGE"], ["TEXT", "IMAGE"]):
+                try:
+                    cfg_kwargs: dict = {"response_modalities": mods}
+                    if hasattr(types, "ImageConfig"):
+                        try:
+                            cfg_kwargs["image_config"] = types.ImageConfig(aspect_ratio=ar)
+                        except Exception:
+                            pass
+                    resp = await IMAGE_CLIENT.aio.models.generate_content(
+                        model=mdl,
+                        contents=gemini_prompt,
+                        config=types.GenerateContentConfig(**cfg_kwargs),
+                    )
+                    candidates = getattr(resp, "candidates", None) or []
+                    for cand in candidates:
+                        content = getattr(cand, "content", None)
+                        parts = getattr(content, "parts", None) or []
+                        for part in parts:
+                            inline = getattr(part, "inline_data", None)
+                            if inline and getattr(inline, "data", None):
+                                raw = inline.data
+                                if isinstance(raw, str):
+                                    import base64
+                                    raw = base64.b64decode(raw)
+                                if raw and len(raw) > 500:
+                                    print(f"[صور-Gemini] تم الإنشاء بنجاح عبر {mdl} ({len(raw)} bytes)")
+                                    return raw, f"Gemini ({mdl})", None
+                    all_429 = False
                     break
-                errors.append(f"{mdl}: {err_txt[:90]}")
+                except Exception as e:
+                    err_txt = str(e)
+                    print(f"[صور-Gemini] {mdl} ({mods}) err:", err_txt[:180])
+                    if "429" not in err_txt and "RESOURCE_EXHAUSTED" not in err_txt:
+                        all_429 = False
+                    if "404" in err_txt or "NOT_FOUND" in err_txt or "429" in err_txt or "RESOURCE_EXHAUSTED" in err_txt or "PERMISSION_DENIED" in err_txt:
+                        errors.append(f"{mdl}: {err_txt[:90]}")
+                        break
+                    errors.append(f"{mdl}: {err_txt[:90]}")
+        if all_429 and gemini_models:
+            _GEMINI_IMG_SKIP_UNTIL = time.monotonic() + 3600.0
+            print("[صور-Gemini] حصة صور Gemini مجانية = 0 -> التبديل التلقائي للبدائل المجانية")
 
-    # 2) Hugging Face FLUX.1-schnell (فائق الدقة والسرعة عند إضافة HF_TOKEN المجاني في Railway)
+    # 2) بديل مجاني 100% فائق الدقة: Hugging Face FLUX.1-schnell (عند إضافة HF_TOKEN المجاني)
     hf_bytes, hf_mdl, hf_err = await asyncio.to_thread(_fetch_hf_flux, en_prompt, ar)
     if hf_bytes:
         print(f"[صور-AI] تم الإنشاء بنجاح عبر {hf_mdl} ({len(hf_bytes)} bytes)")
@@ -948,7 +994,15 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
     if hf_err:
         errors.append(hf_err[:90])
 
-    # 3) احتياط Pollinations فقط عند توفر مفتاح POLLINATIONS_API_KEY
+    # 3) بديل مجاني 100% فائق السرعة: Cloudflare Workers AI FLUX.1-schnell (عند إضافة CF_ACCOUNT_ID + CF_API_TOKEN)
+    cf_bytes, cf_mdl, cf_err = await asyncio.to_thread(_fetch_cf_flux, en_prompt)
+    if cf_bytes:
+        print(f"[صور-AI] تم الإنشاء بنجاح عبر {cf_mdl} ({len(cf_bytes)} bytes)")
+        return cf_bytes, cf_mdl, None
+    if cf_err:
+        errors.append(cf_err[:90])
+
+    # 4) احتياط Pollinations فقط عند توفر مفتاح POLLINATIONS_API_KEY
     if os.getenv("POLLINATIONS_API_KEY", "").strip():
         pol_bytes, pol_mdl, pol_err = await asyncio.to_thread(_fetch_pollinations_fallback, en_prompt, ar)
         if pol_bytes:
@@ -957,7 +1011,7 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
         if pol_err:
             errors.append(pol_err[:90])
 
-    # 4) احتياط AI Horde المجاني (512px بدون أي مفتاح أو Kudos)
+    # 5) بديل مجاني 100% بدون أي مفتاح أو حساب: AI Horde
     horde_bytes, horde_mdl, horde_err = await asyncio.to_thread(_fetch_aihorde_fallback, en_prompt, ar)
     if horde_bytes:
         print(f"[صور-AI] تم الإنشاء بنجاح عبر AI Horde ({horde_mdl}, {len(horde_bytes)} bytes)")
@@ -965,7 +1019,7 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
     if horde_err:
         errors.append(f"AIHorde: {horde_err[:80]}")
 
-    return None, None, " | ".join(errors[:2])[:220] or "تعذّر إنشاء الصورة حالياً"
+    return None, None, " | ".join(errors[-2:])[:220] or "تعذّر إنشاء الصورة حالياً"
 
 BOT_TOOLS = types.Tool(
     function_declarations=[

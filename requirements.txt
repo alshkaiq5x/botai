@@ -5,4 +5,6 @@ google-genai>=1.0.0
 numpy
 yt-dlp[default]
 pytubefix
+huggingface_hub
+Pillow
 voice-recv-dave @ git+https://github.com/omarthailand2231/voice-recv-dave
