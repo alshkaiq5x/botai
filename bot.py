@@ -149,29 +149,52 @@ DEFAULT_SETTINGS = {
 }
 
 
-def load_bot_settings() -> dict:
+def load_bot_settings(guild_id: int | None = None) -> dict:
     cfg = dict(DEFAULT_SETTINGS)
     with _SETTINGS_LOCK:
         try:
             if SETTINGS_FILE.exists():
                 saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
                 if isinstance(saved, dict):
-                    cfg.update(saved)
+                    for k, v in saved.items():
+                        if k != "guilds":
+                            cfg[k] = v
+                    if guild_id is not None:
+                        g_map = saved.get("guilds")
+                        if isinstance(g_map, dict):
+                            g_cfg = g_map.get(str(guild_id))
+                            if isinstance(g_cfg, dict):
+                                cfg.update(g_cfg)
         except Exception as e:
             print("settings load error:", repr(e))
     return cfg
 
 
-def save_bot_settings(updates: dict) -> dict:
-    cfg = load_bot_settings()
-    cfg.update(updates)
+def save_bot_settings(updates: dict, guild_id: int | None = None) -> dict:
     with _SETTINGS_LOCK:
+        raw: dict = {}
+        try:
+            if SETTINGS_FILE.exists():
+                loaded = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    raw = loaded
+        except Exception as e:
+            print("settings read error:", repr(e))
+        if guild_id is not None:
+            g_map = raw.setdefault("guilds", {})
+            if not isinstance(g_map, dict):
+                g_map = {}
+                raw["guilds"] = g_map
+            g_cfg = g_map.setdefault(str(guild_id), {})
+            g_cfg.update(updates)
+        else:
+            raw.update(updates)
         try:
             SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-            SETTINGS_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            SETTINGS_FILE.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception as e:
             print("settings save error:", repr(e))
-    return cfg
+    return load_bot_settings(guild_id=guild_id)
 
 
 FEMALE_VOICES = {"Kore", "Aoede", "Zephyr", "Leda"}
@@ -252,21 +275,108 @@ def _save_memory(data: dict):
             print("memory save error:", repr(e))
 
 
-def remember_fact(guild_id: int, user_name: str, note: str) -> list[str]:
+def remember_fact(guild_id: int, user_name: str, note: str, user_id: int | None = None) -> list[str]:
     data = _load_memory()
-    g = data.setdefault(str(guild_id), {})
-    notes = g.setdefault(user_name.strip(), [])
+    uname = user_name.strip() or "مستخدم"
     note = note.strip()
-    if note and note not in notes:
+    if not note:
+        return []
+    g = data.setdefault(str(guild_id), {})
+    notes = g.setdefault(uname, [])
+    if note not in notes:
         notes.append(note)
-        if len(notes) > 10:
-            notes[:] = notes[-10:]
+        if len(notes) > 20:
+            notes[:] = notes[-20:]
+    if user_id is not None:
+        users = data.setdefault("_users", {})
+        u_rec = users.setdefault(str(user_id), {"name": uname, "notes": []})
+        u_rec["name"] = uname
+        u_notes = u_rec.setdefault("notes", [])
+        if note not in u_notes:
+            u_notes.append(note)
+            if len(u_notes) > 25:
+                u_notes[:] = u_notes[-25:]
     _save_memory(data)
     return notes
 
 
+def forget_fact(guild_id: int, user_name: str = "", keyword: str = "", user_id: int | None = None) -> int:
+    data = _load_memory()
+    removed = 0
+    kw = _norm_ar(keyword.strip()) if keyword else ""
+    clear_all = (not kw) or kw in ("الكل", "كلشي", "كل شي", "all")
+
+    def _filter_list(items: list[str]) -> list[str]:
+        nonlocal removed
+        if clear_all:
+            removed += len(items)
+            return []
+        kept = [x for x in items if kw not in _norm_ar(x)]
+        removed += len(items) - len(kept)
+        return kept
+
+    g = data.get(str(guild_id))
+    if isinstance(g, dict):
+        u_norm = _norm_ar(user_name.strip()) if user_name else ""
+        for k in list(g.keys()):
+            if not u_norm or _norm_ar(k) == u_norm or u_norm in _norm_ar(k):
+                if isinstance(g[k], list):
+                    g[k] = _filter_list(g[k])
+                    if not g[k]:
+                        del g[k]
+
+    if user_id is not None:
+        users = data.get("_users")
+        if isinstance(users, dict) and str(user_id) in users:
+            u_notes = users[str(user_id)].get("notes")
+            if isinstance(u_notes, list):
+                users[str(user_id)]["notes"] = _filter_list(u_notes)
+
+    if removed > 0:
+        _save_memory(data)
+    return removed
+
+
+def get_user_memories(user_id: int | None) -> list[str]:
+    if user_id is None:
+        return []
+    users = _load_memory().get("_users")
+    if isinstance(users, dict):
+        rec = users.get(str(user_id))
+        if isinstance(rec, dict) and isinstance(rec.get("notes"), list):
+            return list(rec["notes"])
+    return []
+
+
 def get_guild_memories(guild_id: int) -> dict[str, list[str]]:
-    return _load_memory().get(str(guild_id), {})
+    raw = _load_memory().get(str(guild_id), {})
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(v, list)}
+
+
+def append_convo_history(guild_id: int, speaker: str, user_text: str, bot_text: str):
+    u_txt = (user_text or "").strip()
+    b_txt = (bot_text or "").strip()
+    if not u_txt and not b_txt:
+        return
+    data = _load_memory()
+    hist_map = data.setdefault("_history", {})
+    hist = hist_map.setdefault(str(guild_id), [])
+    entry = f"{speaker or 'مستخدم'}: {u_txt[:120]} -> البوت: {b_txt[:140]}"
+    hist.append(entry)
+    if len(hist) > 12:
+        hist[:] = hist[-12:]
+    _save_memory(data)
+
+
+def get_convo_history(guild_id: int) -> list[str]:
+    hist_map = _load_memory().get("_history")
+    if isinstance(hist_map, dict):
+        items = hist_map.get(str(guild_id))
+        if isinstance(items, list):
+            return list(items[-6:])
+    return []
 
 
 def _make_chime(freqs: tuple[float, ...], dur_each: float = 0.075, vol: float = 0.16) -> bytes:
@@ -310,7 +420,7 @@ def build_system_prompt(
         "3) close_conversation: اذا كالوا الك اسكت او خلص او كافي حتى تغلق المحادثة وترجع لوضع الانتظار. "
         "4) move_to_channel: اذا طلبوا منك تنتقل لروم صوتي ثاني بالاسم. "
         "5) send_chat_message: اذا طلبوا منك تكتب شي او رابط او كود او ملخص بالشات. "
-        "6) remember_user و get_memories: لحفظ وتذكر معلومات الأشخاص بالسيرفر (اسمهم، لعبتهم المفضلة، لقبهم، اهتماماتهم). "
+        "6) remember_user و get_memories و forget_memory: عندك ذاكرة دائمة تحفظ المعلومات عن الأشخاص عبر كل السيرفرات! أي معلومة شخصية يذكرها أحد (اسمه، لقبه، عمره، محافظته، لعبته المفضلة، فريقه، أغنيته المفضلة، أو إذا گلك احفظ/تذكر) احفظها تلقائياً فوراً بـ remember_user بدون تردد، وإذا طلب تنسى شي استخدم forget_memory. "
         "7) set_timer: اذا طلبوا منك تضبط مؤقت او منبه بعد مدة معينة (ثواني او دقايق). "
         "8) update_game_score: لإدارة الألعاب والمسابقات الثقافية وحساب نقاط اللاعبين بالروم. "
         "9) change_bot_settings: لتغيير إعدادات البوت (الصوت لبنت أو رجالي، اللهجة/الأسلوب، مدة السكوت، نغمات التنبيه، وضع النداء، الترحيب التلقائي، أو حماية المغادرة). "
@@ -496,8 +606,19 @@ BOT_TOOLS = types.Tool(
         ),
         types.FunctionDeclaration(
             name="get_memories",
-            description="استرجاع كل المعلومات المحفوظة عن الأشخاص في هذا السيرفر.",
+            description="استرجاع كل المعلومات المحفوظة عن الأشخاص في هذا السيرفر وذاكرة المتحدث الدائمة عبر كل السيرفرات.",
             parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        ),
+        types.FunctionDeclaration(
+            name="forget_memory",
+            description="حذف معلومة محفوظة أو مسح ذاكرة شخص معين عندما يطلب المستخدم نسيان معلومة.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "user_name": types.Schema(type=types.Type.STRING, description="اسم الشخص المطلوب حذف معلومته"),
+                    "keyword": types.Schema(type=types.Type.STRING, description="كلمة من المعلومة المطلوب حذفها، أو اتركه فارغاً لمسح كل ذاكرته"),
+                },
+            ),
         ),
         types.FunctionDeclaration(
             name="set_timer",
@@ -1261,6 +1382,7 @@ class GeminiSink(voice_recv.AudioSink):
 class VoiceSession:
     def __init__(self, vc: voice_recv.VoiceRecvClient, owner_id: int, text_channel=None):
         self.vc = vc
+        self.guild_id: int | None = vc.guild.id if getattr(vc, "guild", None) else None
         self.owner_id = owner_id
         self.text_channel = text_channel
         self.queue: asyncio.Queue = asyncio.Queue()
@@ -1269,7 +1391,7 @@ class VoiceSession:
         self.model_idx = 0
         self.connected_ok = False
         self.greeted = False
-        cfg = load_bot_settings()
+        cfg = load_bot_settings(guild_id=self.guild_id)
         self.use_search = cfg.get("use_search", True)
         self.voice_name: str = str(cfg.get("voice", VOICE))
         self.style_key: str = str(cfg.get("style", "عراقي"))
@@ -1420,23 +1542,22 @@ class VoiceSession:
             else:
                 denied.append("only_owner")
 
-        saved = save_bot_settings(updates) if updates else load_bot_settings()
-        # تطبيق التغييرات على كل جلسات البوت النشطة فوراً
-        for sess in list(bot.session_objs.values()):
-            sess.voice_name = str(saved.get("voice", VOICE))
-            sess.wake_word = str(saved.get("wake_word", WAKE_WORD))
-            sess.style_key = str(saved.get("style", "عراقي"))
-            sess.convo_timeout = float(saved.get("convo_timeout", CONVO_TIMEOUT))
-            sess.admin_only_leave = bool(saved.get("admin_only_leave", ADMIN_ONLY_LEAVE))
-            sess.beeps_enabled = bool(saved.get("beeps_enabled", True))
-            sess.only_owner = bool(saved.get("only_owner", True))
-            sess.welcome_enabled = bool(saved.get("welcome_enabled", True))
-            sess.wake_mode = bool(saved.get("wake_mode", bool(WAKE_WORD)))
-            if need_reconnect:
-                sess.reconnect_requested = True
-            sess.schedule_panel_refresh()
+        saved = save_bot_settings(updates, guild_id=self.guild_id) if updates else load_bot_settings(guild_id=self.guild_id)
+        # تطبيق التغييرات على جلسة هذا السيرفر فقط حتى يشتغل البوت بعدة سيرفرات باستقلالية تامة
+        self.voice_name = str(saved.get("voice", VOICE))
+        self.wake_word = str(saved.get("wake_word", WAKE_WORD))
+        self.style_key = str(saved.get("style", "عراقي"))
+        self.convo_timeout = float(saved.get("convo_timeout", CONVO_TIMEOUT))
+        self.admin_only_leave = bool(saved.get("admin_only_leave", ADMIN_ONLY_LEAVE))
+        self.beeps_enabled = bool(saved.get("beeps_enabled", True))
+        self.only_owner = bool(saved.get("only_owner", True))
+        self.welcome_enabled = bool(saved.get("welcome_enabled", True))
+        self.wake_mode = bool(saved.get("wake_mode", bool(WAKE_WORD)))
+        if need_reconnect:
+            self.reconnect_requested = True
+        self.schedule_panel_refresh()
         if updates:
-            print(f"[إعدادات البوت] تم الحفظ والتطبيق على كامل البوت: {updates}")
+            print(f"[إعدادات السيرفر {self.guild_id}] تم الحفظ والتطبيق: {updates}")
         return {"updated": updates, "denied": denied, "current_settings": saved}
 
     async def _send_text_chat(self, text: str) -> bool:
@@ -1542,6 +1663,11 @@ class VoiceSession:
             else:
                 tone_txt = " | نبرة الصوت: هادئ"
         mem_txt = ""
+        combined_notes: list[str] = []
+        if uid is not None:
+            for n in get_user_memories(uid):
+                if n not in combined_notes:
+                    combined_notes.append(n)
         guild = getattr(self.vc, "guild", None)
         if guild:
             mem = get_guild_memories(guild.id)
@@ -1553,7 +1679,11 @@ class VoiceSession:
                         notes = v
                         break
             if notes:
-                mem_txt = " | الذاكرة: " + "، ".join(notes[:5])
+                for n in notes:
+                    if n not in combined_notes:
+                        combined_notes.append(n)
+        if combined_notes:
+            mem_txt = " | الذاكرة: " + "، ".join(combined_notes[:8])
         return f"[المتحدث الآن: {name} | الصفة: {role}{tone_txt}{mem_txt}]"
 
     async def _notify_speaker_to_ai(self, session, force: bool = False):
@@ -1849,6 +1979,9 @@ class VoiceSession:
             if mem:
                 mem_lines = "; ".join(f"{k}: {', '.join(v)}" for k, v in list(mem.items())[:15])
                 ctx += f"\nذاكرة السيرفر عن الأشخاص: {mem_lines}."
+            hist = get_convo_history(guild.id)
+            if hist:
+                ctx += "\nآخر محادثات محفوظة بهذا السيرفر (للاستمرارية):\n- " + "\n- ".join(hist)
         return ctx
 
     async def _run(self):
@@ -2121,13 +2254,35 @@ class VoiceSession:
                 return {"status": "error"}
             uname = str(args.get("user_name", "")).strip() or caller_name or "مستخدم"
             note = str(args.get("note", "")).strip()
-            notes = remember_fact(guild.id, uname, note)
-            print(f"[ذاكرة] حفظت عن {uname}: {note}")
+            target_uid = caller_uid
+            ch = getattr(self.vc, "channel", None)
+            if ch is not None and uname:
+                u_norm = _norm_ar(uname)
+                for m in getattr(ch, "members", []):
+                    if not getattr(m, "bot", False) and (u_norm in _norm_ar(m.display_name) or _norm_ar(m.display_name) in u_norm):
+                        target_uid = m.id
+                        break
+            notes = remember_fact(guild.id, uname, note, user_id=target_uid)
+            self._tool_updated_status = True
+            self.set_status(f"🧠 حفظت بالذاكرة عن **{uname}**: {note[:80]}")
+            print(f"[ذاكرة] حفظت عن {uname} (uid={target_uid}): {note}")
             return {"status": "saved", "user_name": uname, "notes": notes}
 
         if name == "get_memories":
             mem = get_guild_memories(guild.id) if guild else {}
-            return {"memories": mem}
+            user_mem = get_user_memories(caller_uid) if caller_uid is not None else []
+            return {"server_memories": mem, "caller_cross_server_memories": user_mem}
+
+        if name == "forget_memory":
+            if not guild:
+                return {"status": "error"}
+            uname = str(args.get("user_name", "")).strip() or caller_name or ""
+            kw = str(args.get("keyword", "")).strip()
+            removed = forget_fact(guild.id, user_name=uname, keyword=kw, user_id=caller_uid)
+            self._tool_updated_status = True
+            self.set_status(f"🧹 تم حذف {removed} معلومة من الذاكرة")
+            print(f"[ذاكرة] حذفت {removed} معلومة عن {uname} (kw={kw!r})")
+            return {"status": "deleted" if removed else "not_found", "removed_count": removed}
 
         if name == "set_timer":
             secs = int(args.get("seconds", 60))
@@ -2360,8 +2515,16 @@ class VoiceSession:
                 if sc.turn_complete:
                     if self.pending_audio and not self._turn_allowed():
                         print(f"[تجاهل] كتمت رد عشوائي | النص: {self.recent_input_text!r} | المتحدث: {self.last_speaker_name!r}")
-                    elif self._turn_output_text and self._turn_allowed() and not self._tool_updated_status:
-                        self.set_status(f"🗣️ {self._turn_output_text[:350]}")
+                    elif self._turn_output_text and self._turn_allowed():
+                        if not self._tool_updated_status:
+                            self.set_status(f"🗣️ {self._turn_output_text[:350]}")
+                        if self.guild_id and self.recent_input_text.strip() and not self.allow_greeting_audio:
+                            append_convo_history(
+                                self.guild_id,
+                                self.last_speaker_name or "مستخدم",
+                                self.recent_input_text.strip(),
+                                self._turn_output_text.strip(),
+                            )
                     self.pending_audio.clear()
                     self.recent_input_text = ""
                     self._turn_output_text = ""
@@ -2396,8 +2559,40 @@ class Bot(discord.Client):
             print("Cleared duplicate global slash commands")
         except Exception as e:
             print("Global clear error:", repr(e))
+        print(f"Bot active in {len(self.guilds)} server(s)")
+
+    async def on_guild_join(self, guild: discord.Guild):
+        """مزامنة الأوامر تلقائياً وفورياً عند دخول البوت أي سيرفر جديد."""
+        try:
+            self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+            print(f"[سيرفر جديد] Joined {guild.name} ({guild.id}) -> synced {len(synced)} commands")
+        except Exception as e:
+            print(f"[سيرفر جديد] Guild sync error ({guild.name}):", repr(e))
+
+    async def on_guild_remove(self, guild: discord.Guild):
+        """تنظيف الجلسة الصوتية إذا تم طرد البوت من سيرفر بدون التأثير على باقي السيرفرات."""
+        sess = self.session_objs.pop(guild.id, None)
+        if sess:
+            sess.player.stop_music()
+        task = self.sessions.pop(guild.id, None)
+        if task and not task.done():
+            task.cancel()
+        print(f"[سيرفر] Removed from {guild.name} ({guild.id})")
 
     async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+        # إذا تم فصل البوت نفسه يدوياً من الروم الصوتي: ننظف جلسته حتى يگدر يرجع يصعد فوراً
+        if self.user and member.id == self.user.id:
+            if before.channel is not None and after.channel is None:
+                sess = self.session_objs.pop(member.guild.id, None)
+                if sess:
+                    sess.player.stop_music()
+                    asyncio.create_task(sess.refresh_panel(closed=True))
+                task = self.sessions.pop(member.guild.id, None)
+                if task and not task.done():
+                    task.cancel()
+                print(f"[فصل] تم فصل البوت من روم {before.channel.name} في سيرفر {member.guild.name}")
+            return
         if member.bot:
             return
         sess = self.session_objs.get(member.guild.id)
@@ -2474,7 +2669,7 @@ class ControlPanelView(discord.ui.View):
         return bot.session_objs.get(self.guild_id)
 
     def _sync_labels(self):
-        cfg = load_bot_settings()
+        cfg = load_bot_settings(guild_id=self.guild_id)
         sess = self._get_sess()
         only_owner = sess.only_owner if sess else bool(cfg.get("only_owner", True))
         wake_word = sess.wake_word if sess else str(cfg.get("wake_word", WAKE_WORD))
@@ -2504,7 +2699,7 @@ class ControlPanelView(discord.ui.View):
         self.btn_welcome.style = discord.ButtonStyle.success if welcome_on else discord.ButtonStyle.secondary
 
     def build_embed(self) -> discord.Embed:
-        cfg = load_bot_settings()
+        cfg = load_bot_settings(guild_id=self.guild_id)
         sess = self._get_sess()
         only_owner = sess.only_owner if sess else bool(cfg.get("only_owner", True))
         wake_word = sess.wake_word if sess else str(cfg.get("wake_word", WAKE_WORD))
@@ -2768,9 +2963,9 @@ async def reply_mode(interaction: discord.Interaction, target: app_commands.Choi
     if sess:
         sess.apply_settings_update({"only_owner": only_owner}, bypass_auth=True)
     else:
-        save_bot_settings({"only_owner": only_owner})
+        save_bot_settings({"only_owner": only_owner}, guild_id=interaction.guild.id)
     msg = "👑 تم تحويل الرد إلى **المطور/اللي صعّد البوت فقط**." if only_owner else "👥 تم تحويل الرد إلى **الجميع**."
-    await interaction.response.send_message(msg)
+    await interaction.response.send_message(msg, ephemeral=True)
 
 
 @bot.tree.command(name="leave", description="اطلع من الروم الصوتي")
@@ -2801,11 +2996,11 @@ async def change_voice(interaction: discord.Interaction, name: app_commands.Choi
     if sess:
         sess.apply_settings_update({"voice": name.value}, bypass_auth=True)
     else:
-        save_bot_settings({"voice": name.value})
-    await interaction.response.send_message(f"تم تغيير الصوت وحفظه بكامل البوت إلى **{name.value}** 🔊")
+        save_bot_settings({"voice": name.value}, guild_id=interaction.guild.id)
+    await interaction.response.send_message(f"تم تغيير الصوت وحفظه لهذا السيرفر إلى **{name.value}** 🔊", ephemeral=True)
 
 
-@bot.tree.command(name="style", description="تغيير لهجة وأسلوب علشكا وحفظه بكامل البوت")
+@bot.tree.command(name="style", description="تغيير لهجة وأسلوب علشكا وحفظه لهذا السيرفر")
 @app_commands.choices(
     mode=[app_commands.Choice(name=k, value=k) for k in VOICE_STYLES.keys()]
 )
@@ -2814,8 +3009,8 @@ async def change_style(interaction: discord.Interaction, mode: app_commands.Choi
     if sess:
         sess.apply_settings_update({"style": mode.value}, bypass_auth=True)
     else:
-        save_bot_settings({"style": mode.value})
-    await interaction.response.send_message(f"تم تغيير الأسلوب وحفظه بكامل البوت إلى **{mode.value}** 🎭")
+        save_bot_settings({"style": mode.value}, guild_id=interaction.guild.id)
+    await interaction.response.send_message(f"تم تغيير الأسلوب وحفظه لهذا السيرفر إلى **{mode.value}** 🎭", ephemeral=True)
 
 
 @bot.tree.command(name="protect", description="تفعيل أو إيقاف حماية المغادرة (فقط المشرفين أو اللي دخّله)")
@@ -2833,34 +3028,45 @@ async def protect(interaction: discord.Interaction, state: app_commands.Choice[s
     if sess:
         sess.apply_settings_update({"admin_only_leave": val}, bypass_auth=True)
     else:
-        save_bot_settings({"admin_only_leave": val})
+        save_bot_settings({"admin_only_leave": val}, guild_id=interaction.guild.id)
     msg = "تم **تفعيل** حماية المغادرة وحفظها 🔒" if val else "تم **إيقاف** حماية المغادرة وحفظها 🔓"
-    await interaction.response.send_message(msg)
+    await interaction.response.send_message(msg, ephemeral=True)
 
 
-@bot.tree.command(name="settings", description="عرض إعدادات علشكا الحالية المحفوظة")
+@bot.tree.command(name="settings", description="عرض إعدادات البوت الحالية لهذا السيرفر")
 async def show_settings(interaction: discord.Interaction):
-    cfg = load_bot_settings()
+    cfg = load_bot_settings(guild_id=interaction.guild.id)
     lines = [
         f"• **الاسم الحالي:** {cfg.get('wake_word', WAKE_WORD)}",
         f"• **الصوت:** {cfg.get('voice')}",
         f"• **اللهجة/الأسلوب:** {cfg.get('style')}",
         f"• **وضع الرد:** {'المطور/اللي صعّده فقط 👑' if cfg.get('only_owner') else 'الجميع 👥'}",
         f"• **نظام النداء:** {'مفعّل (بالاسم فقط)' if cfg.get('wake_mode') else 'مطفّي (يرد على الكل)'}",
+        f"• **الترحيب التلقائي:** {'مفعّل 👋' if cfg.get('welcome_enabled', True) else 'مطفّي'}",
         f"• **مدة السكوت:** {cfg.get('convo_timeout')} ثانية",
         f"• **نغمات التنبيه:** {'مفعّلة' if cfg.get('beeps_enabled') else 'مطفّية'}",
         f"• **حماية المغادرة:** {'للمشرفين فقط 🔒' if cfg.get('admin_only_leave') else 'مفتوحة للكل 🔓'}",
+        f"• **السيرفرات المتصل بها البوت حالياً:** {len(bot.session_objs)} / {len(bot.guilds)}",
     ]
-    await interaction.response.send_message("⚙️ **إعدادات علشكا الحالية:**\n" + "\n".join(lines), ephemeral=True)
+    await interaction.response.send_message("⚙️ **إعدادات هذا السيرفر:**\n" + "\n".join(lines), ephemeral=True)
 
 
-@bot.tree.command(name="memory", description="عرض ذاكرة علشكا المحفوظة عن أعضاء السيرفر")
+@bot.tree.command(name="memory", description="عرض ذاكرة البوت الدائمة عنك وعن هذا السيرفر")
 async def show_memory(interaction: discord.Interaction):
+    user_mem = get_user_memories(interaction.user.id)
     mem = get_guild_memories(interaction.guild.id)
-    if not mem:
-        return await interaction.response.send_message("ماكو معلومات محفوظة بعد.", ephemeral=True)
-    lines = [f"• **{u}**: " + " | ".join(notes) for u, notes in list(mem.items())[:20]]
-    await interaction.response.send_message("🧠 **ذاكرة علشكا:**\n" + "\n".join(lines), ephemeral=True)
+    hist = get_convo_history(interaction.guild.id)
+    parts: list[str] = []
+    if user_mem:
+        parts.append("👤 **ذاكرتي الدائمة عنك (عبر كل السيرفرات):**\n• " + "\n• ".join(user_mem[:15]))
+    if mem:
+        lines = [f"• **{u}**: " + " | ".join(notes) for u, notes in list(mem.items())[:15]]
+        parts.append("🏠 **ذاكرة هذا السيرفر:**\n" + "\n".join(lines))
+    if hist:
+        parts.append(f"💬 **آخر محادثات محفوظة:** {len(hist)} محادثة")
+    if not parts:
+        return await interaction.response.send_message("ماكو معلومات محفوظة بعد — احجي وياي بالروم وگلي شي عن نفسك وراح أحفظه فوراً! 🧠", ephemeral=True)
+    await interaction.response.send_message("🧠 **الذاكرة المحفوظة:**\n\n" + "\n\n".join(parts)[:1950], ephemeral=True)
 
 
 @bot.tree.command(name="scores", description="عرض نقاط المسابقة الحالية بالروم")
