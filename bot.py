@@ -157,6 +157,8 @@ def _init_data_storage():
             except Exception:
                 pass
         print(f"[storage] DATA_DIR active -> {_data_dir.resolve()}")
+        cf_ok = bool(os.getenv("CF_ACCOUNT_ID", "").strip() and os.getenv("CF_API_TOKEN", "").strip())
+        print(f"[صور-AI] Cloudflare Workers AI = {'ENABLED' if cf_ok else 'NOT SET (need CF_ACCOUNT_ID + CF_API_TOKEN)'}")
     except Exception as e:
         print(f"[storage] init error ({_data_dir}):", repr(e))
 
@@ -586,6 +588,7 @@ _DISCOVERED_IMG_MODELS: list[str] | None = None
 _DISCOVERED_TEXT_MODELS: list[str] | None = None
 _WORKING_TEXT_MODEL: str | None = None
 _GEMINI_IMG_SKIP_UNTIL: float = 0.0
+_HF_IMG_SKIP_UNTIL: float = 0.0
 
 
 def _discover_gemini_text_models() -> list[str]:
@@ -767,9 +770,10 @@ def _fetch_pollinations_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> t
 
 
 def _fetch_hf_flux(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
-    """إنشاء صور فائقة الدقة عبر Hugging Face InferenceClient الرسمي (provider=auto -> FLUX.1-schnell)."""
+    """إنشاء صور عبر Hugging Face InferenceClient الرسمي (يتوقف ساعة تلقائياً إذا رجّع 402)."""
+    global _HF_IMG_SKIP_UNTIL
     hf_token = os.getenv("HF_TOKEN", "").strip() or os.getenv("HUGGINGFACE_TOKEN", "").strip()
-    if not hf_token:
+    if not hf_token or time.monotonic() < _HF_IMG_SKIP_UNTIL:
         return None, None, None
     try:
         from huggingface_hub import InferenceClient
@@ -784,14 +788,10 @@ def _fetch_hf_flux(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | N
     }
     w, h = dims.get(aspect_ratio, (1024, 1024))
     last_err = None
-    attempts = [
+    for prov, mdl, label in (
         ("auto", "black-forest-labs/FLUX.1-schnell", "FLUX.1-schnell (HF)"),
-        ("fal-ai", "black-forest-labs/FLUX.1-schnell", "FLUX.1-schnell (fal-ai)"),
-        ("nebius", "black-forest-labs/FLUX.1-schnell", "FLUX.1-schnell (nebius)"),
-        ("together", "black-forest-labs/FLUX.1-schnell", "FLUX.1-schnell (together)"),
-        ("nscale", "black-forest-labs/FLUX.1-schnell", "FLUX.1-schnell (nscale)"),
-    ]
-    for prov, mdl, label in attempts:
+        ("hf-inference", "black-forest-labs/FLUX.1-schnell", "FLUX.1-schnell (hf-inference)"),
+    ):
         try:
             client = InferenceClient(provider=prov, api_key=hf_token)
             img = client.text_to_image(en_prompt[:450], model=mdl, width=w, height=h)
@@ -801,8 +801,12 @@ def _fetch_hf_flux(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | N
             if data and len(data) > 2000:
                 return data, label, None
         except Exception as e:
-            last_err = f"{label}: {e}"
+            err_s = str(e)
+            last_err = f"{label}: {err_s}"
             print(f"[صور-AI] {last_err[:170]}")
+            if "402" in err_s or "Payment Required" in err_s:
+                _HF_IMG_SKIP_UNTIL = time.monotonic() + 3600.0
+                break
     return None, None, last_err
 
 
@@ -986,21 +990,21 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
             _GEMINI_IMG_SKIP_UNTIL = time.monotonic() + 3600.0
             print("[صور-Gemini] حصة صور Gemini مجانية = 0 -> التبديل التلقائي للبدائل المجانية")
 
-    # 2) بديل مجاني 100% فائق الدقة: Hugging Face FLUX.1-schnell (عند إضافة HF_TOKEN المجاني)
-    hf_bytes, hf_mdl, hf_err = await asyncio.to_thread(_fetch_hf_flux, en_prompt, ar)
-    if hf_bytes:
-        print(f"[صور-AI] تم الإنشاء بنجاح عبر {hf_mdl} ({len(hf_bytes)} bytes)")
-        return hf_bytes, hf_mdl, None
-    if hf_err:
-        errors.append(hf_err[:90])
-
-    # 3) بديل مجاني 100% فائق السرعة: Cloudflare Workers AI FLUX.1-schnell (عند إضافة CF_ACCOUNT_ID + CF_API_TOKEN)
+    # 2) بديل مجاني 100% فائق السرعة والدقة: Cloudflare Workers AI FLUX.1-schnell (عند إضافة CF_ACCOUNT_ID + CF_API_TOKEN)
     cf_bytes, cf_mdl, cf_err = await asyncio.to_thread(_fetch_cf_flux, en_prompt)
     if cf_bytes:
         print(f"[صور-AI] تم الإنشاء بنجاح عبر {cf_mdl} ({len(cf_bytes)} bytes)")
         return cf_bytes, cf_mdl, None
     if cf_err:
         errors.append(cf_err[:90])
+
+    # 3) احتياط Hugging Face (عند توفر HF_TOKEN)
+    hf_bytes, hf_mdl, hf_err = await asyncio.to_thread(_fetch_hf_flux, en_prompt, ar)
+    if hf_bytes:
+        print(f"[صور-AI] تم الإنشاء بنجاح عبر {hf_mdl} ({len(hf_bytes)} bytes)")
+        return hf_bytes, hf_mdl, None
+    if hf_err:
+        errors.append(hf_err[:90])
 
     # 4) احتياط Pollinations فقط عند توفر مفتاح POLLINATIONS_API_KEY
     if os.getenv("POLLINATIONS_API_KEY", "").strip():
