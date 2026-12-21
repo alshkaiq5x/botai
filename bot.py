@@ -190,6 +190,7 @@ DEFAULT_SETTINGS = {
     "only_owner": True,
     "welcome_enabled": True,
     "autoplay": False,
+    "log_channels": {},
 }
 
 
@@ -474,7 +475,7 @@ def build_system_prompt(
         "13) moderate_member: لإدارة أعضاء الروم الصوتي للمطور والمشرفين فقط (mute كتم شخص، unmute فك الكتم، disconnect طرد شخص من الروم الصوتي). مهم: لا ترفض أبداً أي أمر إدارة أو نقل من المطور حجي علشكا من تلقاء نفسك — استدعِ الأداة دائماً وهي تتحقق تلقائياً. "
         "14) generate_image: لإنشاء ورسم صور احترافية بالذكاء الاصطناعي فوراً بأفضل نموذج (عندما يطلب المستخدم: ارسملي، سويلي صورة، اصنع صورة، صمملي لوجو/خلفية...). "
         "15) get_server_overview: لمعرفة كل شي عن السيرفر بالكامل (عدد الأعضاء، كل الأقسام، كل الرومات الكتابية والصوتية ومنو صاعد بيها، وكل الرتب). "
-        "16) manage_server: للتحكم الكامل وترتيب وتعديل السيرفر بالذكاء الاصطناعي حسب أي طلب صوتي (للمطور والأدمن فقط): smart_edit لتنفيذ أي طلب مخصص على السيرفر بذكاء (مثل: رتّبي الرومات الصوتية بس، سوي قسم خاص للإدارة، زيّني الرتب، امسحي الرومات الفارغة...)، organize لإعادة تصميم كامل السيرفر وحذف القديم، build_theme لبناء ثيم إضافي، give_role/remove_role لإعطاء أو سحب رتبة من شخص، rename_server لتغيير اسم السيرفر، بالإضافة لـ create_category/create_text/create_voice/create_role/rename_channel/delete_channel. "
+        "16) manage_server: أمر واحد شامل بالذكاء الاصطناعي لكل شي يخص السيرفر (للمطور والأدمن فقط): استخدم action='auto' مع تمرير طلب المستخدم في theme لأي طلب ترتيب/تعديل/إعادة بناء/إنشاء لوقات السيرفر (مثل: رتّبي السيرفر كامل مع لوقات، سوي لوق لكل شي، سوي قسم خاص للإدارة، زيّني الرتب...)، أو give_role/remove_role لإعطاء أو سحب رتبة من عضو. "
         "مهم جداً — التعرّف الذكي على المتحدثين والأصوات: "
         "قبل كل جملة تسمعها بالروم راح توصلك ملاحظة بصيغة [المتحدث الآن: الاسم | الصفة | نبرة الصوت | الذاكرة]. "
         "هذا هو الشخص الحقيقي اللي دا يحجي وياك الآن! "
@@ -1171,9 +1172,11 @@ async def _ai_organize_server(guild: discord.Guild, theme: str = "", active_vc: 
     if not plan or len(plan_cats) < 2:
         return False, "تعذّر توليد التصميم الجديد بالذكاء الاصطناعي حالياً — لم يتم حذف أي شيء، جرّب مرة ثانية."
 
-    # نحفظ قائمة الرومات والأقسام القديمة لحذفها بأمان بعد نجاح توليد التصميم
-    to_delete_chans = list(guild.text_channels) + list(guild.voice_channels)
-    to_delete_cats = list(guild.categories)
+    # نحفظ قائمة الرومات والأقسام القديمة لحذفها بأمان بعد نجاح توليد التصميم (مع حماية رومات اللوق إن وُجدت)
+    log_ids = {int(v) for v in (load_bot_settings(guild_id=guild.id).get("log_channels") or {}).values() if v}
+    log_cat_ids = {ch.category_id for ch in list(guild.text_channels) if ch.id in log_ids and ch.category_id}
+    to_delete_chans = [c for c in list(guild.text_channels) + list(guild.voice_channels) if c.id not in log_ids]
+    to_delete_cats = [c for c in list(guild.categories) if c.id not in log_cat_ids]
     deleted_chans = 0
     deleted_cats = 0
     created_cats = 0
@@ -1547,6 +1550,163 @@ async def _ai_smart_edit_server(guild: discord.Guild, instruction: str, active_v
     print(f"[سيرفر-AI] smart_edit done={done_count} failed={failed_count} | req={instruction[:60]}")
     return done_count > 0, summary
 
+
+LOG_TYPES = {
+    "messages": ("🗑️・لوق-الرسائل", "سجل الرسائل المحذوفة والمعدّلة والمسح الجماعي"),
+    "voice": ("🔊・لوق-الصوت", "سجل دخول وخروج وانتقال وكتم وبث الرومات الصوتية"),
+    "moderation": ("🚪・لوق-الطرد-والباند", "سجل الطرد، الحظر، التايم آوت، الألقاب، ودخول وخروج الأعضاء"),
+    "channels": ("📁・لوق-الرومات", "سجل إنشاء وحذف وتعديل الرومات والأقسام والثريدات"),
+    "roles": ("🎭・لوق-الرتب", "سجل إنشاء وحذف وتعديل وإعطاء/سحب الرتب"),
+    "server": ("⚙️・لوق-السيرفر", "سجل إعدادات السيرفر، روابط الدعوة، الإيموجي، وأوامر البوت"),
+}
+
+
+async def _get_audit_actor(guild: discord.Guild, action: discord.AuditLogAction, target_id: int | None = None) -> str | None:
+    """جلب اسم المشرف الذي نفّذ الإجراء من سجل التدقيق (Audit Log) بأمان."""
+    try:
+        async for entry in guild.audit_logs(limit=4, action=action):
+            if target_id is None or getattr(entry.target, "id", None) == target_id:
+                if entry.user:
+                    return f"{entry.user.mention} (`{entry.user.display_name}`)"
+    except Exception:
+        pass
+    return None
+
+
+async def _send_server_log(guild: discord.Guild | None, log_type: str, title: str, description: str, color: discord.Color, fields: list[tuple[str, str, bool]] | None = None):
+    """إرسال سجل مرتب لقناة اللوق المخصصة لهذا النوع في هذا السيرفر."""
+    if guild is None:
+        return
+    cfg = load_bot_settings(guild_id=guild.id)
+    log_map = cfg.get("log_channels") or {}
+    ch_id = log_map.get(log_type)
+    if not ch_id:
+        return
+    ch = guild.get_channel(int(ch_id))
+    if ch is None or not hasattr(ch, "send"):
+        return
+    emb = discord.Embed(
+        title=title,
+        description=description,
+        color=color,
+        timestamp=discord.utils.utcnow(),
+    )
+    for fname, fval, finline in (fields or []):
+        if fval:
+            emb.add_field(name=fname, value=str(fval)[:1000], inline=finline)
+    emb.set_footer(text=f"ALSHKA AI • Logs ({log_type})")
+    try:
+        await ch.send(embed=emb)
+    except Exception as e:
+        print(f"[لوق] send err ({log_type}):", repr(e)[:120])
+
+
+async def _setup_server_logs_channels(guild: discord.Guild) -> tuple[bool, str]:
+    """إنشاء قسم خاص ومخفي للأدمن يحتوي على 5 قنوات لوق منفصلة وحفظها دائماً بـ /data."""
+    me = guild.me
+    if me and not me.guild_permissions.manage_channels:
+        return False, "رتبة البوت ما بيها صلاحية Manage Channels أو Administrator."
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False, send_messages=False),
+    }
+    if me:
+        overwrites[me] = discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True)
+    for r in guild.roles:
+        if r.permissions.administrator:
+            overwrites[r] = discord.PermissionOverwrite(view_channel=True, send_messages=False)
+
+    cat_name = "✦・سـجـلات السـيـرفـر (Logs)"
+    cat = next((c for c in guild.categories if "logs" in c.name.lower() or "سجلات" in _norm_ar(c.name)), None)
+    if cat is None:
+        try:
+            cat = await guild.create_category(name=cat_name, overwrites=overwrites, reason="إعداد قنوات السجلات التلقائية")
+            await asyncio.sleep(0.35)
+        except Exception as e:
+            return False, f"فشل إنشاء قسم السجلات: {e}"
+
+    cfg = load_bot_settings(guild_id=guild.id)
+    log_map = dict(cfg.get("log_channels") or {})
+    lines = []
+    for lkey, (ch_name, ch_topic) in LOG_TYPES.items():
+        existing_id = log_map.get(lkey)
+        ch = guild.get_channel(int(existing_id)) if existing_id else None
+        if ch is None:
+            try:
+                ch = await guild.create_text_channel(
+                    name=ch_name,
+                    category=cat,
+                    topic=ch_topic,
+                    overwrites=overwrites,
+                    reason="إعداد قناة لوق مخصصة",
+                )
+                await asyncio.sleep(0.35)
+            except Exception as e:
+                lines.append(f"❌ `{lkey}`: تعذّر الإنشاء ({e})")
+                continue
+        log_map[lkey] = ch.id
+        lines.append(f"• **{ch_topic}**: {ch.mention}")
+
+    save_bot_settings({"log_channels": log_map}, guild_id=guild.id)
+    return True, "✅ تم إنشاء وربط كل قنوات اللوق الخاصة بالإدارة وحفظها في `/data`:\n" + "\n".join(lines)
+
+
+async def _ai_unified_server_command(guild: discord.Guild, request: str, active_vc: discord.VoiceChannel | None = None) -> tuple[bool, str]:
+    """العقل الموحّد للسيرفر: يفهم أي طلب بالعربي/العراقي بالذكاء الاصطناعي وينفّذ الترتيب/التعديل/اللوقات بأمر واحد."""
+    req = (request or "").strip() or "رتب السيرفر بالكامل بشكل أنيق وسوي لوقات لكل شي"
+    classifier_prompt = (
+        "أنت منسّق ذكي لأوامر إدارة سيرفر دسكورد.\n"
+        f"طلب المستخدم: «{req}»\n"
+        "حلّل الطلب وحدّد ماذا يريد المستخدم بالضبط. أرجع JSON خام فقط بهذا الشكل:\n"
+        '{"mode": "rebuild_clean | build_theme | smart_edit | logs_only", "setup_logs": true, "theme": "وصف مختصر"}\n'
+        "القواعد:\n"
+        "- rebuild_clean: إذا طلب إعادة تصميم/ترتيب كامل السيرفر أو مسح القديم وبناء السيرفر بشكل أجمل.\n"
+        "- build_theme: إذا طلب إضافة ثيم جديد فقط بدون مسح القديم.\n"
+        "- logs_only: إذا طلب فقط إنشاء قنوات اللوق/السجلات بدون تعديل باقي السيرفر.\n"
+        "- smart_edit: إذا طلب تعديل محدد فقط (مثل: سوي روم، غيّر اسم، زيّن الرتب، قسم خاص للإدارة...).\n"
+        "- setup_logs: اجعلها true إذا ذكر اللوق/السجلات/المراقبة/كل شي أو عند rebuild_clean، وإلا false.\n"
+        "أرجع JSON فقط."
+    )
+    raw = await _generate_text_fast(classifier_prompt)
+    intent = _extract_json_obj(raw) or {}
+    mode = str(intent.get("mode", "smart_edit")).lower().strip()
+    setup_logs = bool(intent.get("setup_logs", False))
+    theme = str(intent.get("theme", req)).strip() or req
+    print(f"[سيرفر-AI-موحد] mode={mode} setup_logs={setup_logs} | req={req[:70]}")
+
+    parts: list[str] = []
+    any_ok = False
+
+    if mode == "rebuild_clean":
+        ok, msg = await _ai_organize_server(guild, theme=theme, active_vc=active_vc)
+        any_ok = any_ok or ok
+        parts.append(msg)
+        if setup_logs:
+            ok_l, msg_l = await _setup_server_logs_channels(guild)
+            any_ok = any_ok or ok_l
+            parts.append(msg_l)
+    elif mode == "build_theme":
+        ok, msg = await _ai_build_server_theme(guild, theme=theme)
+        any_ok = any_ok or ok
+        parts.append(msg)
+        if setup_logs:
+            ok_l, msg_l = await _setup_server_logs_channels(guild)
+            any_ok = any_ok or ok_l
+            parts.append(msg_l)
+    elif mode == "logs_only":
+        ok_l, msg_l = await _setup_server_logs_channels(guild)
+        any_ok = ok_l
+        parts.append(msg_l)
+    else:
+        ok, msg = await _ai_smart_edit_server(guild, req, active_vc=active_vc)
+        any_ok = any_ok or ok
+        parts.append(msg)
+        if setup_logs:
+            ok_l, msg_l = await _setup_server_logs_channels(guild)
+            any_ok = any_ok or ok_l
+            parts.append(msg_l)
+
+    return any_ok, "\n\n".join(parts)
+
 BOT_TOOLS = types.Tool(
     function_declarations=[
         types.FunctionDeclaration(
@@ -1772,27 +1932,20 @@ BOT_TOOLS = types.Tool(
         types.FunctionDeclaration(
             name="manage_server",
             description=(
-                "ترتيب وتعديل وبناء كامل السيرفر بالذكاء الاصطناعي حسب أي طلب صوتي (للمطور والأدمن فقط): "
-                "smart_edit (تنفيذ أي طلب مخصص على السيرفر بذكاء بعد قراءة كامل السيرفر)، "
-                "organize (حذف القديم وإعادة تصميم كامل السيرفر بشكل أجمل)، "
-                "build_theme (إضافة أقسام ورومات ورتب لثيم جديد)، "
-                "give_role / remove_role (إعطاء أو سحب رتبة من عضو)، "
-                "rename_server (تغيير اسم السيرفر)، "
-                "create_category، create_text، create_voice، create_role، rename_channel، delete_channel."
+                "أمر واحد شامل بالذكاء الاصطناعي لترتيب وتعديل وبناء السيرفر وإعداد كل قنوات اللوق (للمطور والأدمن فقط). "
+                "استخدم action='auto' مع وضع طلب المستخدم الكامل في theme لأي طلب يخص السيرفر (إعادة تصميم، حذف قديم، ترتيب، تعديل محدد، أو إنشاء قنوات لوق)، "
+                "أو action='give_role' / 'remove_role' لإعطاء أو سحب رتبة من شخص."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "action": types.Schema(
                         type=types.Type.STRING,
-                        description="smart_edit أو organize أو build_theme أو give_role أو remove_role أو rename_server أو create_category أو create_text أو create_voice أو create_role أو rename_channel أو delete_channel",
+                        description="auto (الأفضل لكل طلبات السيرفر واللوقات بالذكاء) أو give_role أو remove_role",
                     ),
-                    "theme": types.Schema(type=types.Type.STRING, description="الطلب المخصص أو وصف الثيم/الترتيب المطلوب"),
-                    "name": types.Schema(type=types.Type.STRING, description="اسم الروم أو القسم أو الرتبة أو العضو"),
-                    "new_name": types.Schema(type=types.Type.STRING, description="الاسم الجديد عند rename_channel أو rename_server"),
+                    "theme": types.Schema(type=types.Type.STRING, description="الطلب الكامل بالعربي أو العراقي (مثال: رتب السيرفر كامل وامسح القديم وسوي لوقات لكل شي)"),
+                    "name": types.Schema(type=types.Type.STRING, description="اسم العضو عند give_role أو remove_role"),
                     "role_name": types.Schema(type=types.Type.STRING, description="اسم الرتبة عند give_role أو remove_role"),
-                    "category_name": types.Schema(type=types.Type.STRING, description="اسم القسم الذي يُوضع فيه الروم الجديد (اختياري)"),
-                    "color_hex": types.Schema(type=types.Type.STRING, description="لون الرتبة بصيغة HEX مثل #FF5733 (اختياري)"),
                 },
                 required=["action"],
             ),
@@ -3812,7 +3965,7 @@ class VoiceSession:
             if not is_admin:
                 return {"status": "denied", "instruction": "اعتذر بلطف وگول إن ترتيب وتعديل السيرفر فقط للمطور أو الأدمن."}
 
-            action = str(args.get("action", "smart_edit")).lower().strip()
+            action = str(args.get("action", "auto")).lower().strip()
             theme = str(args.get("theme", "")).strip()
             item_name = str(args.get("name", "")).strip()
             new_name = str(args.get("new_name", "")).strip()
@@ -3822,6 +3975,17 @@ class VoiceSession:
 
             if self.beeps_enabled:
                 self._play_audio(CMD_BEEP)
+
+            if action == "auto":
+                req_txt = theme or item_name or self.recent_input_text.strip()
+                self.set_status(f"🧠 جاري تنفيذ أمر السيرفر الذكي: {req_txt[:60]}...")
+                self.is_generating_image = True
+                try:
+                    ok, msg = await _ai_unified_server_command(guild, req_txt, active_vc=getattr(self.vc, "channel", None))
+                finally:
+                    self.is_generating_image = False
+                self.set_status(msg[:450])
+                return {"status": "ok" if ok else "error", "summary": msg, "instruction": "بلّغ المستخدم بجملة عراقية قصيرة إنك نفّذت طلبه على السيرفر بالكامل."}
 
             if action == "smart_edit":
                 req_txt = theme or item_name or self.recent_input_text.strip()
@@ -4045,8 +4209,12 @@ class VoiceSession:
 
 
 class Bot(discord.Client):
-    def __init__(self):
-        super().__init__(intents=discord.Intents.default())
+    def __init__(self, privileged: bool = True):
+        intents = discord.Intents.default()
+        if privileged:
+            intents.members = True
+            intents.message_content = True
+        super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
         self.sessions: dict[int, asyncio.Task] = {}
         self.session_objs: dict[int, VoiceSession] = {}
@@ -4109,6 +4277,49 @@ class Bot(discord.Client):
             return
         if member.bot:
             return
+        # تسجيل أحداث الصوت في قناة لوق الصوت (دخول / خروج / انتقال / كتم سيرفر)
+        try:
+            if before.channel is None and after.channel is not None:
+                asyncio.create_task(_send_server_log(
+                    member.guild, "voice", "🟢 دخول روم صوتي",
+                    f"العضو {member.mention} دخل روم **{after.channel.name}**",
+                    discord.Color.green(),
+                ))
+            elif before.channel is not None and after.channel is None:
+                asyncio.create_task(_send_server_log(
+                    member.guild, "voice", "🔴 خروج من روم صوتي",
+                    f"العضو {member.mention} طلع من روم **{before.channel.name}**",
+                    discord.Color.red(),
+                ))
+            elif before.channel is not None and after.channel is not None and before.channel.id != after.channel.id:
+                asyncio.create_task(_send_server_log(
+                    member.guild, "voice", "🔀 انتقال بين رومات صوتية",
+                    f"العضو {member.mention} انتقل من **{before.channel.name}** إلى **{after.channel.name}**",
+                    discord.Color.gold(),
+                ))
+            elif before.mute != after.mute:
+                st = "🔇 تم كتمه بالسيرفر (Server Mute)" if after.mute else "🔊 تم فك الكتم عنه"
+                asyncio.create_task(_send_server_log(
+                    member.guild, "voice", st,
+                    f"العضو {member.mention} في روم **{after.channel.name if after.channel else '?'}**",
+                    discord.Color.orange(),
+                ))
+            elif before.deaf != after.deaf:
+                st = "🔇 تم إغلاق السماعة عنه (Server Deafen)" if after.deaf else "🎧 تم فك إغلاق السماعة"
+                asyncio.create_task(_send_server_log(
+                    member.guild, "voice", st,
+                    f"العضو {member.mention} في روم **{after.channel.name if after.channel else '?'}**",
+                    discord.Color.orange(),
+                ))
+            elif before.self_stream != after.self_stream:
+                st = "📺 بدأ بث شاشة (Stream)" if after.self_stream else "📺 أنهى بث الشاشة"
+                asyncio.create_task(_send_server_log(
+                    member.guild, "voice", st,
+                    f"العضو {member.mention} في روم **{after.channel.name if after.channel else '?'}**",
+                    discord.Color.blurple(),
+                ))
+        except Exception:
+            pass
         sess = self.session_objs.get(member.guild.id)
         if not sess or not sess.vc.is_connected():
             return
@@ -4123,6 +4334,256 @@ class Bot(discord.Client):
                 await sess.announcements.put(
                     f"صعد الآن شخص جديد للروم الصوتي اسمه ({member.display_name}). رحّب بيه بجملة عراقية قصيرة ولطيفة جداً."
                 )
+
+    async def on_message_delete(self, message: discord.Message):
+        if not message.guild or getattr(message.author, "bot", False):
+            return
+        content = message.content or "*[محتوى غير متاح أو مرفق فقط]*"
+        await _send_server_log(
+            message.guild, "messages", "🗑️ رسالة محذوفة",
+            f"في {message.channel.mention} بواسطة {message.author.mention}",
+            discord.Color.red(),
+            fields=[("المحتوى", content[:900], False)],
+        )
+
+    async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        if not after.guild or getattr(after.author, "bot", False):
+            return
+        if before.content == after.content:
+            return
+        await _send_server_log(
+            after.guild, "messages", "✏️ رسالة معدّلة",
+            f"في {after.channel.mention} بواسطة {after.author.mention}",
+            discord.Color.gold(),
+            fields=[
+                ("قبل التعديل", (before.content or "—")[:450], False),
+                ("بعد التعديل", (after.content or "—")[:450], False),
+            ],
+        )
+
+    async def on_guild_channel_create(self, channel: discord.abc.GuildChannel):
+        actor = await _get_audit_actor(channel.guild, discord.AuditLogAction.channel_create, channel.id)
+        await _send_server_log(
+            channel.guild, "channels", "🟢 إنشاء روم/قسم جديد",
+            f"الاسم: **{channel.name}** (`{channel.type.name}`)",
+            discord.Color.green(),
+            fields=[("بواسطة", actor, True)] if actor else None,
+        )
+
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
+        actor = await _get_audit_actor(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
+        await _send_server_log(
+            channel.guild, "channels", "🗑️ حذف روم/قسم",
+            f"الاسم: **{channel.name}** (`{channel.type.name}`)",
+            discord.Color.red(),
+            fields=[("بواسطة", actor, True)] if actor else None,
+        )
+
+    async def on_guild_channel_update(self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
+        if before.name == after.name:
+            return
+        actor = await _get_audit_actor(after.guild, discord.AuditLogAction.channel_update, after.id)
+        await _send_server_log(
+            after.guild, "channels", "✏️ تعديل اسم روم/قسم",
+            f"من **{before.name}** إلى **{after.name}**",
+            discord.Color.gold(),
+            fields=[("بواسطة", actor, True)] if actor else None,
+        )
+
+    async def on_guild_role_create(self, role: discord.Role):
+        actor = await _get_audit_actor(role.guild, discord.AuditLogAction.role_create, role.id)
+        await _send_server_log(
+            role.guild, "roles", "🟢 إنشاء رتبة جديدة",
+            f"الرتبة: {role.mention} (`{role.name}`)",
+            discord.Color.green(),
+            fields=[("بواسطة", actor, True)] if actor else None,
+        )
+
+    async def on_guild_role_delete(self, role: discord.Role):
+        actor = await _get_audit_actor(role.guild, discord.AuditLogAction.role_delete, role.id)
+        await _send_server_log(
+            role.guild, "roles", "🗑️ حذف رتبة",
+            f"الرتبة: **{role.name}**",
+            discord.Color.red(),
+            fields=[("بواسطة", actor, True)] if actor else None,
+        )
+
+    async def on_guild_role_update(self, before: discord.Role, after: discord.Role):
+        if before.name == after.name and before.color == after.color:
+            return
+        actor = await _get_audit_actor(after.guild, discord.AuditLogAction.role_update, after.id)
+        await _send_server_log(
+            after.guild, "roles", "✏️ تعديل رتبة",
+            f"الرتبة: {after.mention} (قبل: `{before.name}` -> بعد: `{after.name}`)",
+            discord.Color.gold(),
+            fields=[("بواسطة", actor, True)] if actor else None,
+        )
+
+    async def on_member_ban(self, guild: discord.Guild, user: discord.User | discord.Member):
+        actor = await _get_audit_actor(guild, discord.AuditLogAction.ban, user.id)
+        await _send_server_log(
+            guild, "moderation", "🔨 حظر عضو (Ban)",
+            f"العضو: **{user.display_name}** (`{user.id}`)",
+            discord.Color.dark_red(),
+            fields=[("بواسطة", actor, True)] if actor else None,
+        )
+
+    async def on_member_unban(self, guild: discord.Guild, user: discord.User):
+        actor = await _get_audit_actor(guild, discord.AuditLogAction.unban, user.id)
+        await _send_server_log(
+            guild, "moderation", "🔓 فك حظر عضو (Unban)",
+            f"العضو: **{user.display_name}** (`{user.id}`)",
+            discord.Color.green(),
+            fields=[("بواسطة", actor, True)] if actor else None,
+        )
+
+    async def on_member_remove(self, member: discord.Member):
+        actor = await _get_audit_actor(member.guild, discord.AuditLogAction.kick, member.id)
+        if actor:
+            await _send_server_log(
+                member.guild, "moderation", "👢 طرد عضو (Kick)",
+                f"العضو: **{member.display_name}** (`{member.id}`)",
+                discord.Color.red(),
+                fields=[("بواسطة", actor, True)],
+            )
+        else:
+            await _send_server_log(
+                member.guild, "moderation", "🚪 مغادرة عضو للسيرفر",
+                f"العضو: **{member.display_name}** (`{member.id}`)",
+                discord.Color.orange(),
+            )
+
+    async def on_member_join(self, member: discord.Member):
+        await _send_server_log(
+            member.guild, "moderation", "👋 انضمام عضو جديد",
+            f"العضو: {member.mention} (`{member.id}`)",
+            discord.Color.green(),
+        )
+
+    async def on_bulk_message_delete(self, messages: list[discord.Message]):
+        if not messages or not messages[0].guild:
+            return
+        ch = messages[0].channel
+        await _send_server_log(
+            messages[0].guild, "messages", "🧹 مسح جماعي للرسائل",
+            f"تم مسح **{len(messages)}** رسالة في {ch.mention}",
+            discord.Color.dark_red(),
+        )
+
+    async def on_thread_create(self, thread: discord.Thread):
+        await _send_server_log(
+            thread.guild, "channels", "🧵 إنشاء ثريد جديد",
+            f"الثريد: {thread.mention} (`{thread.name}`)",
+            discord.Color.green(),
+        )
+
+    async def on_thread_delete(self, thread: discord.Thread):
+        await _send_server_log(
+            thread.guild, "channels", "🗑️ حذف ثريد",
+            f"الثريد: **{thread.name}**",
+            discord.Color.red(),
+        )
+
+    async def on_guild_update(self, before: discord.Guild, after: discord.Guild):
+        changes = []
+        if before.name != after.name:
+            changes.append(("الاسم", f"`{before.name}` -> `{after.name}`", False))
+        if before.icon != after.icon:
+            changes.append(("صورة السيرفر", "تم تغيير صورة السيرفر 🖼️", False))
+        if before.banner != after.banner:
+            changes.append(("البانر", "تم تغيير بانر السيرفر", False))
+        if not changes:
+            return
+        actor = await _get_audit_actor(after, discord.AuditLogAction.guild_update)
+        if actor:
+            changes.append(("بواسطة", actor, True))
+        await _send_server_log(
+            after, "server", "⚙️ تحديث إعدادات السيرفر",
+            f"تم تعديل إعدادات **{after.name}**",
+            discord.Color.gold(),
+            fields=changes,
+        )
+
+    async def on_invite_create(self, invite: discord.Invite):
+        if not invite.guild:
+            return
+        inviter = invite.inviter.mention if invite.inviter else "غير معروف"
+        ch_txt = invite.channel.mention if invite.channel else "?"
+        await _send_server_log(
+            invite.guild, "server", "🔗 إنشاء رابط دعوة",
+            f"الرابط: `{invite.code}` إلى {ch_txt}",
+            discord.Color.green(),
+            fields=[("أنشأه", inviter, True), ("أقصى استخدام", str(invite.max_uses or "غير محدود"), True)],
+        )
+
+    async def on_invite_delete(self, invite: discord.Invite):
+        if not invite.guild:
+            return
+        await _send_server_log(
+            invite.guild, "server", "🗑️ حذف رابط دعوة",
+            f"تم حذف رابط الدعوة `{invite.code}`",
+            discord.Color.red(),
+        )
+
+    async def on_guild_emojis_update(self, guild: discord.Guild, before: tuple[discord.Emoji, ...], after: tuple[discord.Emoji, ...]):
+        added = [str(e) for e in after if e not in before]
+        removed = [e.name for e in before if e not in after]
+        if not added and not removed:
+            return
+        fields = []
+        if added:
+            fields.append(("➕ إيموجي أُضيفت", " ".join(added[:15]), False))
+        if removed:
+            fields.append(("➖ إيموجي حُذفت", "، ".join(removed[:15]), False))
+        await _send_server_log(
+            guild, "server", "😀 تحديث إيموجي السيرفر",
+            f"تم تعديل إيموجي **{guild.name}**",
+            discord.Color.blurple(),
+            fields=fields,
+        )
+
+    async def on_member_update(self, before: discord.Member, after: discord.Member):
+        # 1) تغيير اللقب (Nickname)
+        if before.nick != after.nick:
+            await _send_server_log(
+                after.guild, "moderation", "✏️ تغيير لقب عضو",
+                f"العضو: {after.mention}",
+                discord.Color.gold(),
+                fields=[("اللقب السابق", before.nick or before.name, True), ("اللقب الجديد", after.nick or after.name, True)],
+            )
+        # 2) التايم آوت (Timeout)
+        if before.timed_out_until != after.timed_out_until:
+            if after.timed_out_until:
+                await _send_server_log(
+                    after.guild, "moderation", "⏳ تايم آوت لعضو (Timeout)",
+                    f"العضو: {after.mention}",
+                    discord.Color.orange(),
+                    fields=[("ينتهي في", f"<t:{int(after.timed_out_until.timestamp())}:R>", True)],
+                )
+            else:
+                await _send_server_log(
+                    after.guild, "moderation", "✅ فك التايم آوت عن عضو",
+                    f"العضو: {after.mention}",
+                    discord.Color.green(),
+                )
+        # 3) تغيير الرتب
+        if before.roles == after.roles:
+            return
+        added = [r.mention for r in after.roles if r not in before.roles]
+        removed = [r.mention for r in before.roles if r not in after.roles]
+        if not added and not removed:
+            return
+        fields = []
+        if added:
+            fields.append(("➕ رتب أُضيفت", " ".join(added), False))
+        if removed:
+            fields.append(("➖ رتب أُزيلت", " ".join(removed), False))
+        await _send_server_log(
+            after.guild, "roles", "🎭 تحديث رتب عضو",
+            f"العضو: {after.mention}",
+            discord.Color.blurple(),
+            fields=fields,
+        )
 
 
 bot = Bot()
@@ -4749,19 +5210,12 @@ async def imagine_cmd(
     await interaction.followup.send(embed=emb, file=discord.File(io.BytesIO(img_bytes), filename=fname))
 
 
-@bot.tree.command(name="setup_server", description="إعادة تصميم وترتيب كامل السيرفر بالذكاء الاصطناعي (للمطور والأدمن فقط)")
+@bot.tree.command(name="server", description="أمر واحد بالذكاء الاصطناعي لكل شي بالسيرفر (إعادة تصميم، ترتيب، تعديل، ولوقات كاملة)")
 @app_commands.guild_only()
-@app_commands.describe(mode="اختر نوع الترتيب", theme="وصف الأسلوب أو الثيم المطلوب (مثلاً: سيرفر گيمنگ عراقي فخم)")
-@app_commands.choices(
-    mode=[
-        app_commands.Choice(name="✨ إعادة تصميم كامل (يحذف القديم ويبني نفس السيرفر بشكل أجمل)", value="organize"),
-        app_commands.Choice(name="🏗️ إضافة أقسام ورومات جديدة حسب ثيم (بدون حذف القديم)", value="build_theme"),
-    ]
-)
-async def setup_server_cmd(
+@app_commands.describe(request="اكتب أي طلب بالعربي أو العراقي (مثال: رتب السيرفر كامل وامسح القديم وسوي لوقات لكل شي)")
+async def server_unified_cmd(
     interaction: discord.Interaction,
-    mode: app_commands.Choice[str],
-    theme: str = "سيرفر عربي احترافي ومرتّب وفخم",
+    request: str = "رتب السيرفر بالكامل بشكل أنيق وسوي لوقات لكل شي",
 ):
     is_admin = interaction.user.id == OWNER_ID or (
         isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
@@ -4769,46 +5223,23 @@ async def setup_server_cmd(
     if not is_admin:
         return await interaction.response.send_message("🔒 هذا الأمر للمطور أو الأدمن فقط.", ephemeral=True)
     await interaction.response.defer(ephemeral=True)
-    if mode.value == "build_theme":
-        ok, summary = await _ai_build_server_theme(interaction.guild, theme=theme)
-    else:
-        active_vc = getattr(interaction.guild.voice_client, "channel", None) if interaction.guild.voice_client else None
-        ok, summary = await _ai_organize_server(interaction.guild, theme=theme, active_vc=active_vc)
-    color = discord.Color.green() if ok else discord.Color.red()
-    emb = discord.Embed(
-        title="🏗️ مهندس السيرفر الذكي",
-        description=summary,
-        color=color,
-    )
-    emb.set_footer(text="ALSHKA AI • AI Server Architect")
-    try:
-        await interaction.followup.send(embed=emb, ephemeral=True)
-    except Exception:
-        pass
-
-
-@bot.tree.command(name="server_ai", description="نفّذ أي طلب ذكي على السيرفر (تعديل، ترتيب، رومات، رتب، خصوصية) بحرية كاملة")
-@app_commands.guild_only()
-@app_commands.describe(request="اكتب طلبك بالعربي أو العراقي (مثلاً: رتّب الرومات الصوتية وسوي قسم خاص للإدارة وزخرف الرتب)")
-async def server_ai_cmd(interaction: discord.Interaction, request: str):
-    is_admin = interaction.user.id == OWNER_ID or (
-        isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
-    )
-    if not is_admin:
-        return await interaction.response.send_message("🔒 هذا الأمر للمطور أو الأدمن فقط.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True)
     active_vc = getattr(interaction.guild.voice_client, "channel", None) if interaction.guild.voice_client else None
-    ok, summary = await _ai_smart_edit_server(interaction.guild, request.strip(), active_vc=active_vc)
+    ok, summary = await _ai_unified_server_command(interaction.guild, request.strip(), active_vc=active_vc)
     emb = discord.Embed(
-        title="🧠 التعديل الذكي للسيرفر",
-        description=f"> {request[:250]}\n\n{summary}",
+        title="🧠 إدارة وترتيب السيرفر بالذكاء الاصطناعي",
+        description=f"> {request[:220]}\n\n{summary[:3600]}",
         color=discord.Color.green() if ok else discord.Color.red(),
     )
-    emb.set_footer(text="ALSHKA AI • Smart Server Manager")
+    emb.set_footer(text="ALSHKA AI • All-in-One Server Architect")
     try:
         await interaction.followup.send(embed=emb, ephemeral=True)
     except Exception:
         pass
 
 
-bot.run(TOKEN)
+try:
+    bot.run(TOKEN)
+except discord.errors.PrivilegedIntentsRequired:
+    print("[تحذير] Privileged Intents غير مفعّلة في Discord Developer Portal -> التشغيل بالصلاحيات الافتراضية")
+    bot._connection._intents = discord.Intents.default()
+    bot.run(TOKEN)
