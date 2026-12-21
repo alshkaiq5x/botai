@@ -473,6 +473,7 @@ def build_system_prompt(
         "12) set_translator: لتشغيل أو إيقاف وضع المترجم الفوري بالروم لأي لغة (مثلاً: ترجم كلامي للإنجليزي/تركي/فرنسي/عربي، أو طفي المترجم). "
         "13) moderate_member: لإدارة أعضاء الروم الصوتي للمطور والمشرفين فقط (mute كتم شخص، unmute فك الكتم، disconnect طرد شخص من الروم الصوتي). مهم: لا ترفض أبداً أي أمر إدارة أو نقل من المطور حجي علشكا من تلقاء نفسك — استدعِ الأداة دائماً وهي تتحقق تلقائياً. "
         "14) generate_image: لإنشاء ورسم صور احترافية بالذكاء الاصطناعي فوراً بأفضل نموذج (عندما يطلب المستخدم: ارسملي، سويلي صورة، اصنع صورة، صمملي لوجو/خلفية...). "
+        "15) manage_server: لترتيب وتعديل وبناء كامل السيرفر بالذكاء الاصطناعي للمطور والمشرفين فقط (organize لترتيب وتزيين السيرفر الحالي بدون حذف، build_theme لبناء أقسام ورومات ورتب كاملة حسب أي ثيم، create_category / create_text / create_voice / create_role / rename_channel / delete_channel). "
         "مهم جداً — التعرّف الذكي على المتحدثين والأصوات: "
         "قبل كل جملة تسمعها بالروم راح توصلك ملاحظة بصيغة [المتحدث الآن: الاسم | الصفة | نبرة الصوت | الذاكرة]. "
         "هذا هو الشخص الحقيقي اللي دا يحجي وياك الآن! "
@@ -480,10 +481,11 @@ def build_system_prompt(
         "2) إذا أكثر من شخص بالروم يحجون، ميّز بينهم بذكاء حسب [المتحدث الآن] ولا تخلط بينهم. "
         "3) إذا شخص گلك معلومة عن نفسه (اسمه، لقبه، لعبته المفضلة، محافظته)، احفظها تلقائياً بأداة remember_user حتى تتذكرها دائماً. "
         "4) لا تقرأ النص اللي بين الأقواس المربعة بصوت عالي أبداً. "
-        "مهم جداً — التمييز بين اليوتيوب وكلام البشر: "
-        "ميّز بذكاء بين كلام الشخص الحقيقي وبين صوت الأغاني أو اليوتيوب أو الفيديوهات اللي تشتغل بالخلفية أو بالروم. "
+        "مهم جداً — التمييز الذكي بين الصور والأغاني وكلام البشر: "
+        "1) ميّز بدقة 100% بين طلبات الصور وطلبات الأغاني: أي طلب بصري (ارسملي، سويلي صورة، صمملي لوجو/خلفية، عدّل الصورة، اكتب عليها) -> استدعِ generate_image فقط ولا تشغّل أغنية أبداً! وأي طلب صوتي/موسيقي (شغّل، سمعني، حط أغنية، موسيقى، تخطي، طفي الأغنية) -> استدعِ play_youtube / control_music / stop_youtube فقط ولا ترسم صورة أبداً! مثلاً: (ارسملي صورة كاظم الساهر) = generate_image، بينما (شغّل كاظم الساهر) = play_youtube. "
+        "2) ميّز بذكاء بين كلام الشخص الحقيقي وبين صوت الأغاني أو اليوتيوب أو الفيديوهات اللي تشتغل بالخلفية أو بالروم. "
         "اذا سمعت غناء أو كلمات أغنية أو صوت فيديو/يوتيوب يشتغل من مايك أحد أو بالخلفية، لا ترد عليه أبداً ولا تعامله كسؤال موجّه الك. "
-        "وأثناء ما تكون أنت مشغّل أغنية بالروم: لا ترد ولا تتكلم بأي موضوع ثاني نهائياً — استجب فقط للأوامر اللي تخص الأغاني (تشغيل/إضافة، تخطي، تكرار، إيقاف، مؤقت، استئناف، رفع/خفض الصوت) أو المغادرة."
+        "3) أثناء ما تكون أنت مشغّل أغنية بالروم: لا ترد على السوالف العادية — استجب فقط لأوامر الأغاني (تشغيل/إضافة، تخطي، تكرار، إيقاف، مؤقت، استئناف، رفع/خفض الصوت) أو طلبات إنشاء الصور الصريحة (بدون ما توقف الأغنية) أو المغادرة."
     )
     if translator_lang:
         s += (
@@ -530,14 +532,28 @@ def _matches_wake(text: str, target: str = "علشكا") -> bool:
 
 
 def _matches_play_trigger(text: str) -> bool:
-    """التحقق من وجود أمر تشغيل حقيقي من شخص (حتى لا تغيّر كلمات الأغنية المسربة الأغنية)."""
+    """التحقق من وجود أمر تشغيل أغنية حقيقي من شخص (حتى لا تغيّر كلمات الأغنية المسربة الأغنية)."""
     if not text:
         return False
     t = _norm_ar(text)
     triggers = (
         "شغل", "شغلي", "حط اغنيه", "حطي اغنيه", "حطلي", "حطيلي",
         "اسمعني", "سمعني", "سمعيني", "غير الاغنيه", "غيري الاغنيه",
-        "بدل الاغنيه", "بدلي الاغنيه", "اريد اغنيه", "play",
+        "بدل الاغنيه", "بدلي الاغنيه", "اريد اغنيه", "موسيقي", "اغنيه", "play",
+    )
+    return any(k in t for k in triggers)
+
+
+def _matches_image_trigger(text: str) -> bool:
+    """التحقق من وجود أمر إنشاء أو تعديل صورة حقيقي للتمييز الذكي بين الصور والأغاني."""
+    if not text:
+        return False
+    t = _norm_ar(text)
+    triggers = (
+        "صوره", "ارسم", "ارسملي", "ارسمي", "رسم", "صمم", "صمملي", "تصميم",
+        "لوجو", "شعار", "خلفيه", "افاتار", "عدل الصوره", "عدلي الصوره",
+        "اكتب عليها", "سويلي صوره", "سوي صوره", "اصنع صوره",
+        "draw", "image", "picture", "photo", "logo", "imagine",
     )
     return any(k in t for k in triggers)
 
@@ -1068,6 +1084,261 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
 
     return None, None, " | ".join(errors[:2])[:220] or "تعذّر إنشاء الصورة حالياً"
 
+
+def _extract_json_obj(raw: str | None) -> dict | None:
+    """استخراج كائن JSON صالح من رد الذكاء الاصطناعي حتى لو أحيط بعلامات ```json."""
+    if not raw:
+        return None
+    s = raw.strip()
+    if "```" in s:
+        import re
+        m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", s, re.S)
+        if m:
+            s = m.group(1)
+    start = s.find("{")
+    end = s.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        try:
+            obj = json.loads(s[start : end + 1])
+            if isinstance(obj, dict):
+                return obj
+        except Exception as e:
+            print("[سيرفر-AI] json parse err:", repr(e)[:120])
+    return None
+
+
+def _parse_hex_color(raw: str | None) -> discord.Color:
+    s = (raw or "").strip().lstrip("#")
+    if len(s) == 6:
+        try:
+            return discord.Color(int(s, 16))
+        except Exception:
+            pass
+    return discord.Color.from_rgb(88, 101, 242)
+
+
+async def _ai_organize_server(guild: discord.Guild, theme: str = "") -> tuple[bool, str]:
+    """ترتيب وتزيين كامل السيرفر الحالي بالذكاء الاصطناعي بدون حذف أي روم أو رسالة."""
+    me = guild.me
+    if me and not me.guild_permissions.manage_channels:
+        return False, "رتبة البوت ما بيها صلاحية إدارة الرومات (Manage Channels) أو Administrator."
+
+    cats = [{"id": c.id, "name": c.name} for c in guild.categories[:25]]
+    chans = [
+        {
+            "id": ch.id,
+            "name": ch.name,
+            "type": "voice" if isinstance(ch, discord.VoiceChannel) else "text",
+            "category": ch.category.name if ch.category else None,
+        }
+        for ch in list(guild.text_channels[:40]) + list(guild.voice_channels[:30])
+    ]
+    theme_txt = theme.strip() or "سيرفر دسكورد عربي احترافي ومرتّب وفخم"
+    prompt = (
+        "أنت مهندس ومصمم سيرفرات دسكورد محترف.\n"
+        f"السيرفر اسمه: ({guild.name}). الأسلوب المطلوب: ({theme_txt}).\n"
+        f"الأقسام الحالية: {json.dumps(cats, ensure_ascii=False)}\n"
+        f"الرومات الحالية: {json.dumps(chans, ensure_ascii=False)}\n\n"
+        "المطلوب: رتّب وزيّن كامل السيرفر الحالي بدون حذف أي روم! أرجع JSON فقط بهذا الشكل:\n"
+        "{\n"
+        '  "categories": [{"name": "✦・اسم القسم المزيّن", "channels": [{"id": 123, "new_name": "💬・اسم-الروم"}]}],\n'
+        '  "new_channels": [{"category": "✦・اسم القسم المزيّن", "name": "📢・الاعلانات", "type": "text"}],\n'
+        '  "new_roles": [{"name": "👑 الإدارة", "color": "#F1C40F"}]\n'
+        "}\n"
+        "قواعد صارمة:\n"
+        "1) وزّع كل الرومات الحالية حسب id الصحيح في أقسام منطقية ومزيّنة بإيموجي أنيق (استخدم نفس id من القائمة أعلاه).\n"
+        "2) أضف في new_channels فقط 2 إلى 4 رومات أساسية ناقصة إن وُجدت، وفي new_roles فقط 2 إلى 4 رتب جميلة ناقصة.\n"
+        "3) أسماء الرومات الكتابية قصيرة وجميلة، والصوتية واضحة ومرتّبة.\n"
+        "4) أرجع JSON خام صالح فقط بدون أي شرح."
+    )
+    raw = await _generate_text_fast(prompt)
+    plan = _extract_json_obj(raw)
+    if not plan:
+        return False, "تعذّر توليد خطة الترتيب بالذكاء الاصطناعي حالياً — جرّب مرة ثانية."
+
+    ch_by_id = {ch.id: ch for ch in list(guild.text_channels) + list(guild.voice_channels)}
+    cat_cache: dict[str, discord.CategoryChannel] = {_norm_ar(c.name): c for c in guild.categories}
+    created_cats = 0
+    moved_renamed = 0
+    created_chans = 0
+    created_roles = 0
+
+    # 1) إنشاء/تحديث الأقسام ونقل وتزيين الرومات الموجودة
+    for idx, cat_spec in enumerate((plan.get("categories") or [])[:15]):
+        cname = str(cat_spec.get("name", "")).strip()[:90]
+        if not cname:
+            continue
+        cat_obj = cat_cache.get(_norm_ar(cname))
+        if cat_obj is None:
+            try:
+                cat_obj = await guild.create_category(name=cname, reason="ترتيب السيرفر بالذكاء الاصطناعي")
+                cat_cache[_norm_ar(cname)] = cat_obj
+                created_cats += 1
+                await asyncio.sleep(0.35)
+            except Exception as e:
+                print(f"[سيرفر-AI] create_category err: {e!r}")
+                continue
+        for ch_spec in (cat_spec.get("channels") or [])[:25]:
+            cid = ch_spec.get("id")
+            try:
+                cid = int(cid)
+            except Exception:
+                continue
+            ch_obj = ch_by_id.get(cid)
+            if ch_obj is None:
+                continue
+            new_nm = str(ch_spec.get("new_name", "")).strip()[:90] or ch_obj.name
+            try:
+                edit_kwargs = {}
+                if ch_obj.name != new_nm:
+                    edit_kwargs["name"] = new_nm
+                if ch_obj.category_id != cat_obj.id:
+                    edit_kwargs["category"] = cat_obj
+                if edit_kwargs:
+                    await ch_obj.edit(**edit_kwargs, reason="ترتيب وتزيين السيرفر بالذكاء الاصطناعي")
+                    moved_renamed += 1
+                    await asyncio.sleep(0.35)
+            except Exception as e:
+                print(f"[سيرفر-AI] edit channel {cid} err: {e!r}")
+
+    # 2) إضافة الرومات الأساسية الناقصة
+    existing_ch_norms = {_norm_ar(c.name) for c in list(guild.text_channels) + list(guild.voice_channels)}
+    for nc in (plan.get("new_channels") or [])[:8]:
+        nm = str(nc.get("name", "")).strip()[:90]
+        ctype = str(nc.get("type", "text")).lower().strip()
+        cat_nm = str(nc.get("category", "")).strip()
+        if not nm or _norm_ar(nm) in existing_ch_norms:
+            continue
+        cat_obj = cat_cache.get(_norm_ar(cat_nm)) if cat_nm else None
+        try:
+            if ctype == "voice":
+                await guild.create_voice_channel(name=nm, category=cat_obj, reason="ترتيب السيرفر بالذكاء الاصطناعي")
+            else:
+                await guild.create_text_channel(name=nm, category=cat_obj, reason="ترتيب السيرفر بالذكاء الاصطناعي")
+            existing_ch_norms.add(_norm_ar(nm))
+            created_chans += 1
+            await asyncio.sleep(0.35)
+        except Exception as e:
+            print(f"[سيرفر-AI] create_channel {nm} err: {e!r}")
+
+    # 3) إضافة الرتب التنظيمية الناقصة (إذا للبوت صلاحية Manage Roles)
+    if me and me.guild_permissions.manage_roles:
+        existing_roles = {_norm_ar(r.name) for r in guild.roles}
+        for rs in (plan.get("new_roles") or [])[:6]:
+            rname = str(rs.get("name", "")).strip()[:80]
+            if not rname or _norm_ar(rname) in existing_roles:
+                continue
+            try:
+                await guild.create_role(
+                    name=rname,
+                    color=_parse_hex_color(rs.get("color")),
+                    hoist=True,
+                    reason="ترتيب السيرفر بالذكاء الاصطناعي",
+                )
+                existing_roles.add(_norm_ar(rname))
+                created_roles += 1
+                await asyncio.sleep(0.35)
+            except Exception as e:
+                print(f"[سيرفر-AI] create_role {rname} err: {e!r}")
+
+    summary = (
+        f"✅ تم ترتيب وتزيين سيرفر **{guild.name}** بالذكاء الاصطناعي!\n"
+        f"• أقسام جديدة: **{created_cats}**\n"
+        f"• رومات تم ترتيبها وتزيينها: **{moved_renamed}**\n"
+        f"• رومات إضافية أُنشئت: **{created_chans}**\n"
+        f"• رتب ملوّنة أُنشئت: **{created_roles}**"
+    )
+    print(f"[سيرفر-AI] organize done on {guild.name}: cats={created_cats} moved={moved_renamed} ch={created_chans} roles={created_roles}")
+    return True, summary
+
+
+async def _ai_build_server_theme(guild: discord.Guild, theme: str) -> tuple[bool, str]:
+    """بناء هيكلية أقسام ورومات ورتب احترافية كاملة بالذكاء الاصطناعي حسب الثيم المطلوب."""
+    me = guild.me
+    if me and not me.guild_permissions.manage_channels:
+        return False, "رتبة البوت ما بيها صلاحية إدارة الرومات (Manage Channels) أو Administrator."
+
+    theme_txt = (theme or "سيرفر گيمنگ وسوالف عراقي احترافي").strip()
+    prompt = (
+        "أنت مصمم سيرفرات دسكورد محترف.\n"
+        f"صمّم هيكلية كاملة وفخمة لسيرفر دسكورد بهذا الثيم: ({theme_txt}).\n"
+        "أرجع JSON خام صالح فقط بهذا الشكل:\n"
+        "{\n"
+        '  "categories": [\n'
+        '    {"name": "✦・الترحيب والمعلومات", "channels": [{"name": "📜・القوانين", "type": "text"}, {"name": "📢・الاعلانات", "type": "text"}]},\n'
+        '    {"name": "✦・الرومات الصوتية", "channels": [{"name": "🎙️ ديوانية عامة", "type": "voice"}, {"name": "🎮 روم الألعاب", "type": "voice"}]}\n'
+        "  ],\n"
+        '  "roles": [{"name": "👑 الإدارة", "color": "#F1C40F"}, {"name": "💎 VIP", "color": "#9B59B6"}, {"name": "🎮 لاعب", "color": "#3498DB"}]\n'
+        "}\n"
+        "القواعد: صمّم 4 إلى 6 أقسام مرتّبة، بكل قسم 2 إلى 4 رومات (نصية وصوتية)، و 4 إلى 6 رتب بألوان متناسقة. أرجع JSON فقط."
+    )
+    raw = await _generate_text_fast(prompt)
+    plan = _extract_json_obj(raw)
+    if not plan:
+        return False, "تعذّر تصميم السيرفر بالذكاء الاصطناعي حالياً — جرّب مرة ثانية."
+
+    created_cats = 0
+    created_chans = 0
+    created_roles = 0
+    existing_cats = {_norm_ar(c.name): c for c in guild.categories}
+
+    for cat_spec in (plan.get("categories") or [])[:8]:
+        cname = str(cat_spec.get("name", "")).strip()[:90]
+        if not cname:
+            continue
+        cat_obj = existing_cats.get(_norm_ar(cname))
+        if cat_obj is None:
+            try:
+                cat_obj = await guild.create_category(name=cname, reason=f"بناء ثيم: {theme_txt[:60]}")
+                existing_cats[_norm_ar(cname)] = cat_obj
+                created_cats += 1
+                await asyncio.sleep(0.35)
+            except Exception as e:
+                print(f"[سيرفر-AI] build cat err: {e!r}")
+                continue
+        for ch_spec in (cat_spec.get("channels") or [])[:8]:
+            nm = str(ch_spec.get("name", "")).strip()[:90]
+            ctype = str(ch_spec.get("type", "text")).lower().strip()
+            if not nm:
+                continue
+            try:
+                if ctype == "voice":
+                    await guild.create_voice_channel(name=nm, category=cat_obj, reason=f"بناء ثيم: {theme_txt[:60]}")
+                else:
+                    await guild.create_text_channel(name=nm, category=cat_obj, reason=f"بناء ثيم: {theme_txt[:60]}")
+                created_chans += 1
+                await asyncio.sleep(0.35)
+            except Exception as e:
+                print(f"[سيرفر-AI] build ch {nm} err: {e!r}")
+
+    if me and me.guild_permissions.manage_roles:
+        existing_roles = {_norm_ar(r.name) for r in guild.roles}
+        for rs in (plan.get("roles") or [])[:8]:
+            rname = str(rs.get("name", "")).strip()[:80]
+            if not rname or _norm_ar(rname) in existing_roles:
+                continue
+            try:
+                await guild.create_role(
+                    name=rname,
+                    color=_parse_hex_color(rs.get("color")),
+                    hoist=True,
+                    reason=f"بناء ثيم: {theme_txt[:60]}",
+                )
+                existing_roles.add(_norm_ar(rname))
+                created_roles += 1
+                await asyncio.sleep(0.35)
+            except Exception as e:
+                print(f"[سيرفر-AI] build role {rname} err: {e!r}")
+
+    summary = (
+        f"✅ تم بناء وتصميم ثيم **{theme_txt[:60]}** بنجاح!\n"
+        f"• الأقسام المُنشأة: **{created_cats}**\n"
+        f"• الرومات المُنشأة: **{created_chans}**\n"
+        f"• الرتب الملوّنة: **{created_roles}**"
+    )
+    print(f"[سيرفر-AI] build_theme done on {guild.name}: cats={created_cats} ch={created_chans} roles={created_roles}")
+    return True, summary
+
 BOT_TOOLS = types.Tool(
     function_declarations=[
         types.FunctionDeclaration(
@@ -1280,6 +1551,30 @@ BOT_TOOLS = types.Tool(
                     "aspect_ratio": types.Schema(type=types.Type.STRING, description="أبعاد الصورة اختياري: 1:1 أو 16:9 أو 9:16"),
                 },
                 required=["prompt"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="manage_server",
+            description=(
+                "ترتيب وتعديل وبناء كامل السيرفر بالذكاء الاصطناعي (للمطور والمشرفين فقط): "
+                "organize (ترتيب وتزيين وتنظيم كامل السيرفر الحالي بالذكاء بدون حذف الرسائل)، "
+                "build_theme (بناء أقسام ورومات ورتب جديدة كاملة حسب ثيم مثل گيمنگ/سوالف/متجر)، "
+                "create_category، create_text، create_voice، create_role، rename_channel، delete_channel."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "action": types.Schema(
+                        type=types.Type.STRING,
+                        description="organize أو build_theme أو create_category أو create_text أو create_voice أو create_role أو rename_channel أو delete_channel",
+                    ),
+                    "theme": types.Schema(type=types.Type.STRING, description="وصف الثيم أو أسلوب الترتيب المطلوب (مثال: سيرفر گيمنگ عراقي فخم)"),
+                    "name": types.Schema(type=types.Type.STRING, description="اسم الروم أو القسم أو الرتبة المطلوب إنشاؤها أو تعديلها"),
+                    "new_name": types.Schema(type=types.Type.STRING, description="الاسم الجديد عند rename_channel"),
+                    "category_name": types.Schema(type=types.Type.STRING, description="اسم القسم الذي يُوضع فيه الروم الجديد (اختياري)"),
+                    "color_hex": types.Schema(type=types.Type.STRING, description="لون الرتبة بصيغة HEX مثل #FF5733 (اختياري مع create_role)"),
+                },
+                required=["action"],
             ),
         ),
     ],
@@ -2895,8 +3190,8 @@ class VoiceSession:
         guild = getattr(self.vc, "guild", None)
         caller_uid, caller_name = self._pick_caller()
 
-        # أثناء تشغيل الأغنية: نسمح فقط بأدوات الأغاني والمغادرة حتى ما تتأثر بكلمات الأغنية
-        if self.player.is_playing_music() and name not in ("play_youtube", "stop_youtube", "control_music", "leave_voice_channel"):
+        # أثناء تشغيل الأغنية: نسمح بأدوات الأغاني + إنشاء الصور الصريحة (بدون إيقاف الأغنية) + المغادرة
+        if self.player.is_playing_music() and name not in ("play_youtube", "stop_youtube", "control_music", "generate_image", "leave_voice_channel"):
             return {"status": "ignored", "instruction": "لا تتكلم لأن هناك أغنية مشغّلة حالياً."}
 
         if name == "leave_voice_channel":
@@ -3059,6 +3354,10 @@ class VoiceSession:
             return self.apply_settings_update(args, caller_uid=caller_uid)
 
         if name == "play_youtube":
+            # تمييز ذكي: إذا الشخص طلب صورة صراحةً وليس أغنية، نوجّه الذكاء لأداة الصور فوراً
+            if _matches_image_trigger(self.recent_input_text) and not _matches_play_trigger(self.recent_input_text):
+                print(f"[تمييز صور/أغاني] حوّلت طلب صورة خاطئ من play_youtube إلى generate_image | النص: {self.recent_input_text!r}")
+                return {"status": "wrong_tool", "instruction": "المستخدم طلب صورة وليس أغنية! استدعِ أداة generate_image فوراً بدل play_youtube."}
             # أثناء تشغيل أغنية: نسمح بالتشغيل إذا ناداه بالاسم أو استخدم صيغة طلب أغنية (للحماية من كلمات الأغنية المسرّبة)
             if self.player.is_playing_music() and not (
                 _matches_play_trigger(self.recent_input_text)
@@ -3216,6 +3515,17 @@ class VoiceSession:
                 return {"status": "error", "reason": repr(e)}
 
         if name == "generate_image":
+            # تمييز ذكي: إذا الشخص طلب أغنية صراحةً وليس صورة، نوجّه الذكاء لأداة الأغاني فوراً
+            if _matches_play_trigger(self.recent_input_text) and not _matches_image_trigger(self.recent_input_text):
+                print(f"[تمييز صور/أغاني] حوّلت طلب أغنية خاطئ من generate_image إلى play_youtube | النص: {self.recent_input_text!r}")
+                return {"status": "wrong_tool", "instruction": "المستخدم طلب تشغيل أغنية وليس صورة! استدعِ أداة play_youtube فوراً بدل generate_image."}
+            # أثناء تشغيل أغنية: نسمح بالرسم فقط إذا طلب صورة صراحةً أو نادى البوت (حتى ما ترسم كلمات الأغنية)
+            if self.player.is_playing_music() and not (
+                _matches_image_trigger(self.recent_input_text)
+                or _matches_wake(self.recent_input_text, self.wake_word)
+            ):
+                print(f"[تمييز] تجاهلت رسم عشوائي أثناء الأغنية | النص: {self.recent_input_text!r}")
+                return {"status": "ignored", "instruction": "تجاهل ولا تتكلم لأن الصوت كان من الأغنية."}
             prompt = str(args.get("prompt", "")).strip()
             ar = str(args.get("aspect_ratio", "1:1")).strip() or "1:1"
             if not prompt:
@@ -3232,12 +3542,109 @@ class VoiceSession:
             if not img_bytes:
                 self.set_status(f"❌ تعذّر إنشاء الصورة: {(err or '')[:100]}")
                 return {"status": "error", "reason": err or "فشل إنشاء الصورة"}
-            await self.show_generated_image(img_bytes, prompt, mdl_used or "Gemini Image")
+            await self.show_generated_image(img_bytes, prompt, mdl_used or "FLUX AI")
+            if self.player.is_playing_music():
+                self.allow_music_reply = True
             return {
                 "status": "ok",
                 "model": mdl_used,
                 "instruction": "گول بجملة عراقية قصيرة جداً إنك صممت الصورة وعرضتها بالروم.",
             }
+
+        if name == "manage_server":
+            self._tool_updated_status = True
+            if not guild:
+                return {"status": "error", "reason": "السيرفر غير متاح"}
+            is_admin = caller_uid == OWNER_ID
+            if not is_admin and caller_uid is not None:
+                m_caller = guild.get_member(caller_uid)
+                if m_caller is None and getattr(self.vc, "channel", None):
+                    m_caller = next((m for m in getattr(self.vc.channel, "members", []) if m.id == caller_uid), None)
+                if m_caller is not None and m_caller.guild_permissions.administrator:
+                    is_admin = True
+            if not is_admin:
+                return {"status": "denied", "instruction": "اعتذر بلطف وگول إن ترتيب وتعديل السيرفر فقط للمطور أو الأدمن."}
+
+            action = str(args.get("action", "organize")).lower().strip()
+            theme = str(args.get("theme", "")).strip()
+            item_name = str(args.get("name", "")).strip()
+            new_name = str(args.get("new_name", "")).strip()
+            cat_name = str(args.get("category_name", "")).strip()
+            color_hex = str(args.get("color_hex", "")).strip()
+
+            if self.beeps_enabled:
+                self._play_audio(CMD_BEEP)
+
+            if action == "organize":
+                self.set_status(f"🏗️ جاري ترتيب وتزيين السيرفر بالذكاء الاصطناعي...")
+                self.is_generating_image = True
+                try:
+                    ok, msg = await _ai_organize_server(guild, theme=theme)
+                finally:
+                    self.is_generating_image = False
+                self.set_status(msg[:450])
+                return {"status": "ok" if ok else "error", "summary": msg, "instruction": "بلّغ المستخدم بجملة عراقية قصيرة إنك رتّبت وزيّنت السيرفر بالكامل."}
+
+            if action == "build_theme":
+                self.set_status(f"🏗️ جاري بناء ثيم السيرفر: {theme[:50]}...")
+                self.is_generating_image = True
+                try:
+                    ok, msg = await _ai_build_server_theme(guild, theme=theme or item_name)
+                finally:
+                    self.is_generating_image = False
+                self.set_status(msg[:450])
+                return {"status": "ok" if ok else "error", "summary": msg, "instruction": "بلّغ المستخدم بجملة عراقية قصيرة إنك بنيت ورتّبت أقسام ورومات السيرفر."}
+
+            try:
+                cat_obj = None
+                if cat_name:
+                    cn = _norm_ar(cat_name)
+                    cat_obj = next((c for c in guild.categories if cn in _norm_ar(c.name) or _norm_ar(c.name) in cn), None)
+
+                if action == "create_category" and item_name:
+                    c = await guild.create_category(name=item_name[:90], reason="أمر صوتي بالذكاء الاصطناعي")
+                    self.set_status(f"📁 تم إنشاء قسم: **{c.name}**")
+                    return {"status": "ok", "created": c.name}
+                if action == "create_text" and item_name:
+                    c = await guild.create_text_channel(name=item_name[:90], category=cat_obj, reason="أمر صوتي بالذكاء الاصطناعي")
+                    self.set_status(f"💬 تم إنشاء روم كتابي: **{c.name}**")
+                    return {"status": "ok", "created": c.name}
+                if action == "create_voice" and item_name:
+                    c = await guild.create_voice_channel(name=item_name[:90], category=cat_obj, reason="أمر صوتي بالذكاء الاصطناعي")
+                    self.set_status(f"🎙️ تم إنشاء روم صوتي: **{c.name}**")
+                    return {"status": "ok", "created": c.name}
+                if action == "create_role" and item_name:
+                    r = await guild.create_role(name=item_name[:80], color=_parse_hex_color(color_hex), hoist=True, reason="أمر صوتي بالذكاء الاصطناعي")
+                    self.set_status(f"🏷️ تم إنشاء رتبة: **{r.name}**")
+                    return {"status": "ok", "created": r.name}
+                if action == "rename_channel" and item_name and new_name:
+                    q = _norm_ar(item_name)
+                    all_chs = list(guild.categories) + list(guild.text_channels) + list(guild.voice_channels)
+                    target_ch = next((c for c in all_chs if q in _norm_ar(c.name) or _norm_ar(c.name) in q), None)
+                    if not target_ch:
+                        return {"status": "not_found", "reason": "ما لگيت هذا الروم"}
+                    old_n = target_ch.name
+                    await target_ch.edit(name=new_name[:90], reason="أمر صوتي بالذكاء الاصطناعي")
+                    self.set_status(f"✏️ تم تغيير اسم **{old_n}** إلى **{new_name}**")
+                    return {"status": "ok", "old": old_n, "new": new_name}
+                if action == "delete_channel" and item_name:
+                    q = _norm_ar(item_name)
+                    all_chs = list(guild.text_channels) + list(guild.voice_channels) + list(guild.categories)
+                    target_ch = next((c for c in all_chs if q in _norm_ar(c.name) or _norm_ar(c.name) in q), None)
+                    if not target_ch:
+                        return {"status": "not_found", "reason": "ما لگيت هذا الروم"}
+                    if getattr(self.vc, "channel", None) and target_ch.id == self.vc.channel.id:
+                        return {"status": "denied", "instruction": "گول ما أگدر أحذف الروم الصوتي اللي إحنا بيه حالياً."}
+                    del_n = target_ch.name
+                    await target_ch.delete(reason="أمر صوتي من المطور/الأدمن")
+                    self.set_status(f"🗑️ تم حذف روم: **{del_n}**")
+                    return {"status": "ok", "deleted": del_n}
+                return {"status": "error", "reason": "بيانات الأمر ناقصة"}
+            except discord.Forbidden:
+                self.set_status("❌ البوت يحتاج صلاحية Administrator أو Manage Channels/Roles")
+                return {"status": "forbidden", "instruction": "گول للأسف رتبة البوت ما بيها صلاحية تعديل الرومات أو الرتب بالسيرفر."}
+            except Exception as e:
+                return {"status": "error", "reason": repr(e)[:150]}
 
         return {"status": "unknown_tool"}
 
@@ -4053,6 +4460,40 @@ async def imagine_cmd(
     icon_url = bot.user.display_avatar.url if bot.user else None
     emb.set_footer(text=f"ALSHKA AI • {mdl_used} • {ar}", icon_url=icon_url)
     await interaction.followup.send(embed=emb, file=discord.File(io.BytesIO(img_bytes), filename=fname))
+
+
+@bot.tree.command(name="setup_server", description="ترتيب وتعديل أو بناء كامل السيرفر بالذكاء الاصطناعي (للمطور والأدمن فقط)")
+@app_commands.guild_only()
+@app_commands.describe(mode="اختر نوع الترتيب", theme="وصف الأسلوب أو الثيم المطلوب (مثلاً: سيرفر گيمنگ عراقي فخم)")
+@app_commands.choices(
+    mode=[
+        app_commands.Choice(name="✨ ترتيب وتزيين السيرفر الحالي (بدون حذف أي روم)", value="organize"),
+        app_commands.Choice(name="🏗️ بناء أقسام ورومات ورتب جديدة حسب ثيم", value="build_theme"),
+    ]
+)
+async def setup_server_cmd(
+    interaction: discord.Interaction,
+    mode: app_commands.Choice[str],
+    theme: str = "سيرفر عربي احترافي ومرتّب وفخم",
+):
+    is_admin = interaction.user.id == OWNER_ID or (
+        isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
+    )
+    if not is_admin:
+        return await interaction.response.send_message("🔒 هذا الأمر للمطور أو الأدمن فقط.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    if mode.value == "build_theme":
+        ok, summary = await _ai_build_server_theme(interaction.guild, theme=theme)
+    else:
+        ok, summary = await _ai_organize_server(interaction.guild, theme=theme)
+    color = discord.Color.green() if ok else discord.Color.red()
+    emb = discord.Embed(
+        title="🏗️ مهندس السيرفر الذكي",
+        description=summary,
+        color=color,
+    )
+    emb.set_footer(text="ALSHKA AI • AI Server Architect")
+    await interaction.followup.send(embed=emb, ephemeral=True)
 
 
 bot.run(TOKEN)
