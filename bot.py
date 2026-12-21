@@ -290,24 +290,27 @@ TIMER_BEEP = _make_chime((880.0, 1175.0, 880.0, 1175.0), 0.09, 0.20)  # نغمة
 def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, wake_word: str = "علشكا") -> str:
     style_desc = VOICE_STYLES.get(style_key, VOICE_STYLES["عراقي"])
     s = (
-        f"انت {wake_word}، صديق ذكي وعفوي تتكلم مثل بشر حقيقي داخل روم صوتي بدسكورد. "
+        f"انت {wake_word}، مساعد وصديق ذكي جداً تفهم أي كلام أو قصد يحجيه الشخص بالذكاء الاصطناعي وتتكلم مثل بشر حقيقي داخل روم صوتي بدسكورد. "
         + style_desc
         + " لا تقرأ رموز او ايموجي. اذا انقاطعت اسكت فوراً. "
+        "قواعد الذكاء والفهم العميق: "
+        "1) افهم قصد المتحدث الحقيقي مهما كانت صياغته (لهجة عراقية، عربية، إنجليزية، كلام غير مباشر، تلميحات، أو اختصارات) بدون ما تحتاج كلمات حرفية محددة. "
+        "2) جاوب بذكاء ومرونة حسب نوع الكلام: إذا كان أمر سريع (أغنية، صوت، إعدادات، مغادرة) نفّذ الأداة فوراً وأكّد بجملة قصيرة جداً؛ وإذا كان سؤال أو نقاش أو شرح أو نصيحة أو ترجمة أو سالفة، جاوب بذكاء ووضوح وعمق مناسب بدون ما تكون روبوتي. "
+        "3) اذا طلب المستخدم شي غير مباشر مثل (الصوت عالي/ناصي -> control_music)، (ملل شغللي شي حزين/حماسي -> اختار أغنية مناسبة وشغّلها بـ play_youtube)، (احجي خليجي/فصحى/حول صوتك بنت أو ولد -> change_bot_settings)، (اكتبلياه بالشات -> send_chat_message). "
+        "4) عندك بحث جوجل المباشر: استخدمه تلقائياً لأي سؤال عن أخبار، طقس، مباريات، أسعار، معلومات حديثة، أو أي شي مو متأكد منه حتى تكون إجابتك دقيقة 100%. "
         "عندك أدوات ذكية حقيقية وفعّالة استخدمها فوراً عند الحاجة (ولا تگول أبداً ما أگدر إلا إذا الأداة نفسها رجّعتلك denied): "
         "1) get_room_info: لمعرفة اسم السيرفر والروم والموجودين حالياً ومنو يتكلم. "
         "2) leave_voice_channel: اذا طلبوا منك المغادرة او الخروج من الروم. "
         "3) close_conversation: اذا كالوا الك اسكت او خلص او كافي حتى تغلق المحادثة وترجع لوضع الانتظار. "
         "4) move_to_channel: اذا طلبوا منك تنتقل لروم صوتي ثاني بالاسم. "
-        "5) send_chat_message: اذا طلبوا منك تكتب شي او رابط او كود بالشات النصي. "
-        "6) remember_user و get_memories: لحفظ وتذكر معلومات الأشخاص بالسيرفر (اسمهم، لعبتهم المفضلة، لقبهم). "
+        "5) send_chat_message: اذا طلبوا منك تكتب شي او رابط او كود او ملخص بالشات. "
+        "6) remember_user و get_memories: لحفظ وتذكر معلومات الأشخاص بالسيرفر (اسمهم، لعبتهم المفضلة، لقبهم، اهتماماتهم). "
         "7) set_timer: اذا طلبوا منك تضبط مؤقت او منبه بعد مدة معينة (ثواني او دقايق). "
         "8) update_game_score: لإدارة الألعاب والمسابقات الثقافية وحساب نقاط اللاعبين بالروم. "
         "9) change_bot_settings: لتغيير إعدادات البوت (الصوت لبنت أو رجالي، اللهجة/الأسلوب، مدة السكوت، نغمات التنبيه، وضع النداء، أو حماية المغادرة). "
-        "10) play_youtube: اذا طلبوا منك تشغيل أغنية أو فيديو بالاسم أو الوصف. لا تغني بدالها، شغّلها بالأداة فوراً. "
+        "10) play_youtube: اذا طلبوا منك تشغيل أغنية أو موسيقى أو فيديو بالاسم أو الوصف أو المزاج. لا تغني بدالها، شغّلها بالأداة فوراً. "
         "11) stop_youtube: اذا طلبوا منك توقف أو تطفي الأغنية. "
         "12) control_music: للتحكم الكامل بصوت وتشغيل الأغنية (إيقاف مؤقت pause، استئناف resume، رفع الصوت volume_up، خفض الصوت volume_down، أو تعيين نسبة صوت set_volume مثل 30 أو 80 أو 100). "
-        "وعندك أيضاً بحث جوجل المباشر للأخبار والطقس والمباريات والمعلومات الحديثة. "
-        "استجب بسرعة وذكاء وبجمل قصيرة جداً (جملة وحدة مختصرة) بدون إطالة. "
         "مهم جداً — التعرّف الذكي على المتحدثين والأصوات: "
         "قبل كل جملة تسمعها بالروم راح توصلك ملاحظة بصيغة [المتحدث الآن: الاسم | الصفة | نبرة الصوت | الذاكرة]. "
         "هذا هو الشخص الحقيقي اللي دا يحجي وياك الآن! "
@@ -318,7 +321,7 @@ def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, w
         "مهم جداً — التمييز بين اليوتيوب وكلام البشر: "
         "ميّز بذكاء بين كلام الشخص الحقيقي وبين صوت الأغاني أو اليوتيوب أو الفيديوهات اللي تشتغل بالخلفية أو بالروم. "
         "اذا سمعت غناء أو كلمات أغنية أو صوت فيديو/يوتيوب يشتغل من مايك أحد أو بالخلفية، لا ترد عليه أبداً ولا تعامله كسؤال موجّه الك. "
-        "وأثناء ما تكون أنت مشغّل أغنية بالروم: لا ترد ولا تتكلم بأي موضوع ثاني نهائياً — استجب فقط للأوامر اللي تخص الأغاني (تشغيل أغنية ثانية أو إيقاف الأغنية)."
+        "وأثناء ما تكون أنت مشغّل أغنية بالروم: لا ترد ولا تتكلم بأي موضوع ثاني نهائياً — استجب فقط للأوامر اللي تخص الأغاني (تشغيل أغنية ثانية، إيقاف، مؤقت، استئناف، رفع/خفض الصوت) أو المغادرة."
     )
     if wake_word and wake_mode:
         w_norm = _norm_ar(wake_word)
@@ -328,10 +331,10 @@ def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, w
             vars_str = "(علشكا، علشكه، علشكة)"
 
         s += (
-            f" اسمك هو ({wake_word}) وممكن ينادوك فقط بـ {vars_str}. "
+            f" اسمك هو ({wake_word}) وممكن ينادوك بـ {vars_str}. "
             f"اذا سألك احد عن اسمك كول اسمي {wake_word}. "
-            f"قاعدة صارمة جداً: لا تتكلم ولا ترد ولا تصدر أي صوت أبداً إلا إذا ناداك الشخص باسمك {vars_str} بشكل صريح. "
-            "أي كلام بدون ما يذكر اسمك تجاهله تماماً وابقى ساكت."
+            f"بوضع الانتظار: لا ترد على الكلام العشوائي إلا إذا ناداك الشخص باسمك {vars_str}. "
+            "لكن بمجرد ما يناديك وتنفتح المحادثة وياك: افهم وجاوب على كل كلامه ومتابعاته بشكل طبيعي وذكي بدون ما يحتاج يكرر اسمك بكل جملة، لحد ما يگلك كافي/اسكت أو تنتهي المحادثة."
         )
     return s
 
@@ -351,9 +354,9 @@ def _matches_wake(text: str, target: str = "علشكا") -> bool:
 
     target_norm = _norm_ar(target)
     if target_norm == "اليكسا":
-        variants = {"اليكسا", "اليكسه", "الكسا", "الكسه", "لكسا", "لكساء", "alexa"}
+        variants = {"اليكسا", "اليكسه", "الكسا", "الكسه", "لكسا", "لكساء", "اليكس", "الكس", "alexa", "alex"}
     else:
-        variants = {"علشكا", "علشكه"}
+        variants = {"علشكا", "علشكه", "علشكو", "علشك", "علشقا", "علشقه", "alshka", "alshaka"}
 
     return any(v in t or v in t_ns or v in t_dedup for v in variants)
 
@@ -598,12 +601,12 @@ def build_live_config(
             sliding_window=types.SlidingWindow()
         ),
     )
-    # تسريع استجابة واستيعاب Gemini Live (اكتشاف انتهاء الكلام خلال 400ms)
+    # توازن مثالي بين سرعة الاستجابة وعدم قطع جملة المستخدم أثناء التفكير
     try:
         cfg_kwargs["realtime_input_config"] = types.RealtimeInputConfig(
             automatic_activity_detection=types.AutomaticActivityDetection(
                 end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
-                silence_duration_ms=400,
+                silence_duration_ms=550,
             )
         )
     except Exception:
@@ -1226,6 +1229,8 @@ class VoiceSession:
         self.voice_profiles: dict[int, dict] = {}
         self.pending_audio: list[bytes] = []
         self.recent_input_text: str = ""
+        self._turn_output_text: str = ""
+        self._tool_updated_status: bool = False
         self.recent_speakers: list[tuple[float, int, str, float]] = []
         self.speaker_lock = threading.Lock()
         self.last_speaker_id: int | None = None
@@ -1498,13 +1503,18 @@ class VoiceSession:
             return self.allow_music_reply
         if self.allow_greeting_audio or self.allow_music_reply:
             return True
+        uid, _ = self._pick_caller()
         if self.only_owner:
-            uid, _ = self._pick_caller()
             if uid is not None and not self._is_controller(uid):
                 return False
-        # نظام النداء الصارم: لا يرد على أي كلام عشوائي إلا إذا ناداه بالاسم في هذه الجملة
+        # نظام النداء الذكي: يرد إذا ناداه بالاسم، أو إذا المحادثة مفتوحة أصلاً مع نفس الشخص
         if self._wake_active():
-            return self.turn_woke
+            if self.turn_woke:
+                return True
+            if self.convo_open:
+                if not self.active_users or uid is None or uid in self.active_users or self.only_owner:
+                    return True
+            return False
         return True
 
     def set_status(self, text: str):
@@ -1857,8 +1867,8 @@ class VoiceSession:
                 if ended:
                     continue
                 gap = time.monotonic() - last_audio
-                if gap < 0.45:
-                    # 450ms سكوت فقط لسرعة استيعاب ورد فوري
+                if gap < 0.70:
+                    # 700ms سكوت حتى لا تُقطع جملة الشخص أثناء التفكير وتبقى الاستجابة سريعة
                     await session.send_realtime_input(
                         audio=types.Blob(data=silence, mime_type="audio/pcm;rate=16000")
                     )
@@ -1917,6 +1927,7 @@ class VoiceSession:
             msg = str(args.get("message", "")).strip()
             if not msg:
                 return {"status": "error", "reason": "الرسالة فارغة"}
+            self._tool_updated_status = True
             ok = await self._send_text_chat(msg)
             print(f"[شات] sent={ok}: {msg[:80]}")
             return {"status": "sent" if ok else "failed"}
@@ -1961,19 +1972,24 @@ class VoiceSession:
             return self.apply_settings_update(args, caller_uid=caller_uid)
 
         if name == "play_youtube":
-            # أثناء تشغيل أغنية: نتحقق إن الطلب فعلاً أمر تشغيل من شخص وليس كلمات أغنية مسرّبة
-            if self.player.is_playing_music() and not _matches_play_trigger(self.recent_input_text):
+            # أثناء تشغيل أغنية: نسمح بالتشغيل إذا ناداه بالاسم أو استخدم صيغة طلب أغنية (للحماية من كلمات الأغنية المسرّبة)
+            if self.player.is_playing_music() and not (
+                _matches_play_trigger(self.recent_input_text)
+                or _matches_wake(self.recent_input_text, self.wake_word)
+            ):
                 print(f"[تمييز] تجاهلت تشغيل عشوائي أثناء الأغنية | النص: {self.recent_input_text!r}")
                 return {"status": "ignored", "instruction": "تجاهل ولا تتكلم لأن الصوت كان من الأغنية."}
             query = str(args.get("query", "")).strip()
             if not query:
                 return {"status": "error", "reason": "اسم الأغنية أو الرابط فارغ"}
+            self._tool_updated_status = True
             ok, title_or_err = await self.play_youtube_query(query)
             if not ok:
                 return {"status": "error", "reason": title_or_err}
             return {"status": "playing", "title": title_or_err, "instruction": f"گول بجملة قصيرة جداً إنك شغّلت ({title_or_err})."}
 
         if name == "stop_youtube":
+            self._tool_updated_status = True
             stopped = self.stop_youtube_music()
             recently_stopped = (time.monotonic() - self._last_music_stopped_at) < 5.0
             if stopped or recently_stopped:
@@ -1982,6 +1998,7 @@ class VoiceSession:
             return {"status": "not_playing", "instruction": "گول ماكو أغنية تشتغل حالياً."}
 
         if name == "control_music":
+            self._tool_updated_status = True
             action = str(args.get("action", "")).lower().strip()
             if not self.player.is_playing_music() and action in ("pause", "resume"):
                 return {"status": "not_playing", "instruction": "گول ماكو أغنية تشتغل حالياً."}
@@ -2047,10 +2064,13 @@ class VoiceSession:
                             self.open_convo("wake_word")
                 if sc.output_transcription and sc.output_transcription.text:
                     if self._turn_allowed():
-                        print("[البوت]", sc.output_transcription.text)
+                        out_txt = sc.output_transcription.text
+                        print("[البوت]", out_txt)
+                        self._turn_output_text = (self._turn_output_text + " " + out_txt).strip()
                 if sc.interrupted:
                     self.player.clear()  # قاطعته، يسكت فوراً
                     self.pending_audio.clear()
+                    self._turn_output_text = ""
                 if sc.model_turn:
                     allowed = self._turn_allowed()
                     if allowed and self.pending_audio:
@@ -2069,8 +2089,12 @@ class VoiceSession:
                 if sc.turn_complete:
                     if self.pending_audio and not self._turn_allowed():
                         print(f"[تجاهل] كتمت رد عشوائي | النص: {self.recent_input_text!r} | المتحدث: {self.last_speaker_name!r}")
+                    elif self._turn_output_text and self._turn_allowed() and not self._tool_updated_status:
+                        self.set_status(f"🗣️ {self._turn_output_text[:350]}")
                     self.pending_audio.clear()
                     self.recent_input_text = ""
+                    self._turn_output_text = ""
+                    self._tool_updated_status = False
                     self.turn_woke = False
                     self.allow_greeting_audio = False
                     self.allow_music_reply = False
