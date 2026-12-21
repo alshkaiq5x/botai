@@ -716,31 +716,40 @@ def _translate_to_en_fallback(text: str) -> str:
 
 
 async def _enhance_image_prompt(prompt: str, force_english: bool = False) -> str:
-    """ترجمة دقيقة لوصف المستخدم بالعربي/العراقي إلى وصف إنجليزي مطابق تماماً لطلبه بدون تحريف."""
+    """ترجمة دقيقة لوصف المستخدم بالعربي/العراقي فقط — إذا كان إنجليزياً أصلاً يمرّ فوراً بدون تأخير."""
+    p = prompt.strip()
+    has_ar = any("\u0600" <= c <= "\u06FF" for c in p)
+    if not has_ar:
+        # الوصف إنجليزي أصلاً (مثل أوامر الصوت من Gemini) -> نضيف لمسة جودة سريعة بدون تأخير API
+        if "detailed" in p.lower() or "8k" in p.lower():
+            return p[:480]
+        return f"{p}, highly detailed, sharp focus, cinematic lighting, 8k"[:480]
     sys_q = (
         "You are a precise translator for AI image generation.\n"
-        "Translate the user's Arabic/Iraqi or English image request into clear, accurate English.\n"
+        "Translate the user's Arabic/Iraqi image request into clear, vivid English.\n"
         "STRICT RULES:\n"
-        "1. Keep the EXACT subject, person, animal, object, action, clothing, colors, and setting the user asked for. NEVER invent a different subject.\n"
-        "2. Understand Iraqi Arabic slang accurately (e.g. بزونة=cat, سيارة=car, اسد=lion, ذيب=wolf, بغداد=Baghdad, مطر=rain, ليل=night, شمس=sun, بحر=sea, جبل=mountain, سيف=sword).\n"
-        "3. Add only brief visual quality tags at the end (e.g. 'highly detailed, sharp focus, realistic lighting, 8k').\n"
-        "4. Return ONLY the English prompt in one single line, no quotes, no Arabic, no explanation.\n"
-        f"User request: {prompt}"
+        "1. Keep the EXACT subject, person, animal, object, action, clothing, colors, and setting. NEVER invent a different subject.\n"
+        "2. Understand Iraqi Arabic slang accurately (بزونة=cat, سيارة=car, اسد=lion, ذيب=wolf, بغداد=Baghdad, مطر=rain, ليل=night, سيف=sword).\n"
+        "3. If the user asks to write text on the image, keep that text cleanly in quotes (e.g. text \"...\").\n"
+        "4. Add brief visual quality tags at the end (highly detailed, sharp focus, realistic lighting, 8k).\n"
+        "5. Return ONLY the English prompt in one single line without explanation.\n"
+        f"User request: {p}"
     )
     txt = await _generate_text_fast(sys_q)
     if txt:
-        line = txt.splitlines()[0].strip(" \"'")
-        if line and len(line) >= 3 and not any("\u0600" <= c <= "\u06FF" for c in line):
-            print(f"[صور-AI] ترجمة Gemini: {prompt[:40]} -> {line[:90]}")
-            return line[:420]
-    # احتياط: ترجمة فورية إذا تعذّر موديل النص حتى لا يصل نص عربي خام أبداً
-    if any("\u0600" <= c <= "\u06FF" for c in prompt):
-        tr = await asyncio.to_thread(_translate_to_en_fallback, prompt)
-        if tr and tr != prompt:
-            out = f"{tr}, highly detailed, sharp focus, cinematic lighting, high quality"
-            print(f"[صور-AI] ترجمة احتياطية: {prompt[:40]} -> {out[:90]}")
-            return out[:420]
-    return prompt
+        line = txt.splitlines()[0].strip()
+        # نقبل النتيجة طالما أغلبيتها حروف إنجليزية (حتى لو بداخلها نص عربي مطلوب كتابته على الصورة)
+        en_chars = sum(1 for c in line if "a" <= c.lower() <= "z")
+        if line and en_chars >= 6:
+            print(f"[صور-AI] ترجمة Gemini: {p[:45]} -> {line[:95]}")
+            return line[:480]
+    # احتياط: ترجمة فورية إذا تعذّر موديل النص
+    tr = await asyncio.to_thread(_translate_to_en_fallback, p)
+    if tr and tr != p:
+        out = f"{tr}, highly detailed, sharp focus, cinematic lighting, 8k"
+        print(f"[صور-AI] ترجمة احتياطية: {p[:45]} -> {out[:95]}")
+        return out[:480]
+    return p
 
 
 def _fetch_pollinations_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
@@ -841,7 +850,7 @@ def _fetch_cf_flux(en_prompt: str) -> tuple[bytes | None, str | None, str | None
         "User-Agent": "Mozilla/5.0",
     }
     cf_models = [
-        ("@cf/black-forest-labs/flux-1-schnell", {"prompt": en_prompt[:500], "steps": 4}, "FLUX.1-schnell (Cloudflare)"),
+        ("@cf/black-forest-labs/flux-1-schnell", {"prompt": en_prompt[:500], "steps": 6}, "FLUX.1-schnell (Cloudflare)"),
         ("@cf/stabilityai/stable-diffusion-xl-base-1.0", {"prompt": en_prompt[:500]}, "SDXL (Cloudflare)"),
     ]
     last_err = None
@@ -970,17 +979,23 @@ def _fetch_aihorde_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[
 
 
 async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
-    """توليد صور ذكي: Gemini (إذا مفعّل) -> HuggingFace FLUX المجاني -> Cloudflare FLUX المجاني -> AI Horde المجاني بدون مفاتيح."""
+    """توليد صور فائق السرعة والدقة: Cloudflare FLUX.1-schnell (مجاني 100% وسريع) -> Gemini -> AI Horde."""
     global _GEMINI_IMG_SKIP_UNTIL
     ar = aspect_ratio if aspect_ratio in ("1:1", "16:9", "9:16", "4:3", "3:4") else "1:1"
     en_prompt = await _enhance_image_prompt(prompt, force_english=True)
-    gemini_prompt = f"{en_prompt}"
-    if any("\u0600" <= c <= "\u06FF" for c in prompt):
-        gemini_prompt = f"{en_prompt} (Original request: {prompt.strip()})"
     errors: list[str] = []
 
-    # 1) نماذج Gemini (نتخطاها مؤقتاً ساعة كاملة إذا رجّعت 429 حتى لا تتكرر الأخطاء باللوق)
+    # 1) الأولوية الأولى: Cloudflare Workers AI (FLUX.1-schnell — أسرع وأدق ومجاني يومياً بدون أخطاء 429)
+    cf_bytes, cf_mdl, cf_err = await asyncio.to_thread(_fetch_cf_flux, en_prompt)
+    if cf_bytes:
+        print(f"[صور-AI] تم الإنشاء بنجاح عبر {cf_mdl} ({len(cf_bytes)} bytes)")
+        return cf_bytes, cf_mdl, None
+    if cf_err:
+        errors.append(cf_err[:120])
+
+    # 2) احتياط Gemini Image (يعمل إذا كان الحساب يدعم صور Gemini)
     if time.monotonic() >= _GEMINI_IMG_SKIP_UNTIL:
+        gemini_prompt = f"{en_prompt} (Original request: {prompt.strip()})" if any("\u0600" <= c <= "\u06FF" for c in prompt) else en_prompt
         gemini_models = await asyncio.to_thread(_discover_gemini_image_models)
         all_429 = True
         for mdl in gemini_models:
@@ -1024,15 +1039,7 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
                     errors.append(f"{mdl}: {err_txt[:90]}")
         if all_429 and gemini_models:
             _GEMINI_IMG_SKIP_UNTIL = time.monotonic() + 3600.0
-            print("[صور-Gemini] حصة صور Gemini مجانية = 0 -> التبديل التلقائي للبدائل المجانية")
-
-    # 2) بديل مجاني 100% فائق السرعة والدقة: Cloudflare Workers AI FLUX.1-schnell (عند إضافة CF_ACCOUNT_ID + CF_API_TOKEN)
-    cf_bytes, cf_mdl, cf_err = await asyncio.to_thread(_fetch_cf_flux, en_prompt)
-    if cf_bytes:
-        print(f"[صور-AI] تم الإنشاء بنجاح عبر {cf_mdl} ({len(cf_bytes)} bytes)")
-        return cf_bytes, cf_mdl, None
-    if cf_err:
-        errors.insert(0, cf_err[:120])
+            print("[صور-Gemini] حصة صور Gemini مجانية = 0 -> التخطي التلقائي")
 
     # 3) احتياط Hugging Face (عند توفر HF_TOKEN)
     hf_bytes, hf_mdl, hf_err = await asyncio.to_thread(_fetch_hf_flux, en_prompt, ar)
