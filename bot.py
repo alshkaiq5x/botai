@@ -473,7 +473,8 @@ def build_system_prompt(
         "12) set_translator: لتشغيل أو إيقاف وضع المترجم الفوري بالروم لأي لغة (مثلاً: ترجم كلامي للإنجليزي/تركي/فرنسي/عربي، أو طفي المترجم). "
         "13) moderate_member: لإدارة أعضاء الروم الصوتي للمطور والمشرفين فقط (mute كتم شخص، unmute فك الكتم، disconnect طرد شخص من الروم الصوتي). مهم: لا ترفض أبداً أي أمر إدارة أو نقل من المطور حجي علشكا من تلقاء نفسك — استدعِ الأداة دائماً وهي تتحقق تلقائياً. "
         "14) generate_image: لإنشاء ورسم صور احترافية بالذكاء الاصطناعي فوراً بأفضل نموذج (عندما يطلب المستخدم: ارسملي، سويلي صورة، اصنع صورة، صمملي لوجو/خلفية...). "
-        "15) manage_server: لترتيب وتعديل وبناء كامل السيرفر بالذكاء الاصطناعي للمطور والمشرفين فقط (organize لترتيب وتزيين السيرفر الحالي بدون حذف، build_theme لبناء أقسام ورومات ورتب كاملة حسب أي ثيم، create_category / create_text / create_voice / create_role / rename_channel / delete_channel). "
+        "15) get_server_overview: لمعرفة كل شي عن السيرفر بالكامل (عدد الأعضاء، كل الأقسام، كل الرومات الكتابية والصوتية ومنو صاعد بيها، وكل الرتب). "
+        "16) manage_server: للتحكم الكامل وترتيب وتعديل السيرفر بالذكاء الاصطناعي حسب أي طلب صوتي (للمطور والأدمن فقط): smart_edit لتنفيذ أي طلب مخصص على السيرفر بذكاء (مثل: رتّبي الرومات الصوتية بس، سوي قسم خاص للإدارة، زيّني الرتب، امسحي الرومات الفارغة...)، organize لإعادة تصميم كامل السيرفر وحذف القديم، build_theme لبناء ثيم إضافي، give_role/remove_role لإعطاء أو سحب رتبة من شخص، rename_server لتغيير اسم السيرفر، بالإضافة لـ create_category/create_text/create_voice/create_role/rename_channel/delete_channel. "
         "مهم جداً — التعرّف الذكي على المتحدثين والأصوات: "
         "قبل كل جملة تسمعها بالروم راح توصلك ملاحظة بصيغة [المتحدث الآن: الاسم | الصفة | نبرة الصوت | الذاكرة]. "
         "هذا هو الشخص الحقيقي اللي دا يحجي وياك الآن! "
@@ -1382,6 +1383,170 @@ async def _ai_build_server_theme(guild: discord.Guild, theme: str) -> tuple[bool
     print(f"[سيرفر-AI] build_theme done on {guild.name}: cats={created_cats} ch={created_chans} roles={created_roles}")
     return True, summary
 
+
+def _build_server_snapshot(guild: discord.Guild) -> dict:
+    """بناء خريطة كاملة ومباشرة لكل تفاصيل السيرفر (أقسام، رومات، رتب، أعضاء بالصوت)."""
+    cats = []
+    for c in guild.categories[:25]:
+        c_chans = []
+        for ch in c.channels[:25]:
+            entry = {
+                "id": ch.id,
+                "name": ch.name,
+                "type": "voice" if isinstance(ch, discord.VoiceChannel) else "text",
+            }
+            if isinstance(ch, discord.VoiceChannel):
+                entry["members"] = [m.display_name for m in ch.members if not m.bot]
+            c_chans.append(entry)
+        cats.append({"id": c.id, "name": c.name, "channels": c_chans})
+    loose = [
+        {"id": ch.id, "name": ch.name, "type": "voice" if isinstance(ch, discord.VoiceChannel) else "text"}
+        for ch in list(guild.text_channels) + list(guild.voice_channels)
+        if ch.category is None
+    ][:20]
+    roles = [
+        {"id": r.id, "name": r.name, "color": str(r.color), "admin": r.permissions.administrator}
+        for r in reversed(guild.roles)
+        if not r.is_default()
+    ][:30]
+    return {
+        "server_name": guild.name,
+        "member_count": guild.member_count,
+        "boost_level": guild.premium_tier,
+        "categories": cats,
+        "uncategorized_channels": loose,
+        "roles": roles,
+    }
+
+
+async def _ai_smart_edit_server(guild: discord.Guild, instruction: str, active_vc: discord.VoiceChannel | None = None) -> tuple[bool, str]:
+    """تنفيذ أي طلب مخصص لترتيب أو تعديل السيرفر بالذكاء الاصطناعي بعد قراءة كامل بنية السيرفر."""
+    me = guild.me
+    if me and not me.guild_permissions.manage_channels:
+        return False, "رتبة البوت ما بيها صلاحية Manage Channels أو Administrator."
+    snap = _build_server_snapshot(guild)
+    prompt = (
+        "أنت مدير ومهندس سيرفر دسكورد ذكي جداً.\n"
+        f"خريطة السيرفر الحالية بالكامل:\n{json.dumps(snap, ensure_ascii=False)}\n\n"
+        f"طلب المطور/الأدمن: «{instruction}»\n\n"
+        "حوّل هذا الطلب إلى قائمة عمليات دقيقة لتنفيذها على السيرفر. أرجع JSON خام فقط بهذا الشكل:\n"
+        "{\n"
+        '  "ops": [\n'
+        '    {"op": "rename_server", "new_name": "..."},\n'
+        '    {"op": "create_category", "name": "✦・اسم القسم"},\n'
+        '    {"op": "create_text", "name": "💬・اسم-الروم", "category": "✦・اسم القسم", "private": false, "topic": "..."},\n'
+        '    {"op": "create_voice", "name": "🎙️・اسم-الروم", "category": "✦・اسم القسم", "private": false},\n'
+        '    {"op": "rename_channel", "id": 123, "new_name": "..."},\n'
+        '    {"op": "move_channel", "id": 123, "category": "✦・اسم القسم"},\n'
+        '    {"op": "delete_channel", "id": 123},\n'
+        '    {"op": "create_role", "name": "👑 اسم الرتبة", "color": "#F1C40F"},\n'
+        '    {"op": "rename_role", "id": 456, "new_name": "...", "color": "#3498DB"},\n'
+        '    {"op": "delete_role", "id": 456}\n'
+        "  ]\n"
+        "}\n"
+        "قواعد: نفّذ فقط ما طلبه المستخدم بدقة (لا تحذف شيئاً لم يطلب حذفه). استخدم id الحقيقي من الخريطة أعلاه عند تعديل أو حذف عنصر موجود. أرجع JSON فقط."
+    )
+    raw = await _generate_text_fast(prompt)
+    plan = _extract_json_obj(raw)
+    ops = (plan.get("ops") or []) if plan else []
+    if not ops:
+        return False, "ما گدرت أحوّل الطلب لعمليات واضحة على السيرفر — وضّح الطلب أكثر وجرّب مرة ثانية."
+
+    ch_map = {c.id: c for c in list(guild.categories) + list(guild.text_channels) + list(guild.voice_channels)}
+    role_map = {r.id: r for r in guild.roles}
+    cat_by_name = {_norm_ar(c.name): c for c in guild.categories}
+    done_count = 0
+    failed_count = 0
+
+    def _find_cat(cname: str | None):
+        if not cname:
+            return None
+        cn = _norm_ar(cname)
+        if cn in cat_by_name:
+            return cat_by_name[cn]
+        for k, v in cat_by_name.items():
+            if cn in k or k in cn:
+                return v
+        return None
+
+    for item in ops[:35]:
+        op = str(item.get("op", "")).lower().strip()
+        try:
+            if op == "rename_server" and item.get("new_name"):
+                await guild.edit(name=str(item["new_name"]).strip()[:100], reason="تعديل ذكي بالذكاء الاصطناعي")
+                done_count += 1
+            elif op == "create_category" and item.get("name"):
+                nm = str(item["name"]).strip()[:90]
+                c = await guild.create_category(name=nm, reason="تعديل ذكي بالذكاء الاصطناعي")
+                cat_by_name[_norm_ar(nm)] = c
+                ch_map[c.id] = c
+                done_count += 1
+            elif op in ("create_text", "create_voice") and item.get("name"):
+                nm = str(item["name"]).strip()[:90]
+                cat = _find_cat(item.get("category"))
+                overwrites = None
+                if item.get("private"):
+                    overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False, connect=False)}
+                    if me:
+                        overwrites[me] = discord.PermissionOverwrite(view_channel=True, connect=True, send_messages=True)
+                if op == "create_voice":
+                    c = await guild.create_voice_channel(name=nm, category=cat, overwrites=overwrites or {}, reason="تعديل ذكي")
+                else:
+                    c = await guild.create_text_channel(name=nm, category=cat, topic=str(item.get("topic") or "")[:200] or None, overwrites=overwrites or {}, reason="تعديل ذكي")
+                ch_map[c.id] = c
+                done_count += 1
+            elif op == "rename_channel" and item.get("id") and item.get("new_name"):
+                target = ch_map.get(int(item["id"]))
+                if target:
+                    await target.edit(name=str(item["new_name"]).strip()[:90], reason="تعديل ذكي")
+                    if isinstance(target, discord.CategoryChannel):
+                        cat_by_name[_norm_ar(target.name)] = target
+                    done_count += 1
+            elif op == "move_channel" and item.get("id") and item.get("category"):
+                target = ch_map.get(int(item["id"]))
+                cat = _find_cat(item.get("category"))
+                if target and cat and not isinstance(target, discord.CategoryChannel):
+                    await target.edit(category=cat, reason="تعديل ذكي")
+                    done_count += 1
+            elif op == "delete_channel" and item.get("id"):
+                target = ch_map.get(int(item["id"]))
+                if target and (active_vc is None or target.id != active_vc.id):
+                    await target.delete(reason="تعديل ذكي")
+                    done_count += 1
+            elif op == "create_role" and item.get("name") and me and me.guild_permissions.manage_roles:
+                r = await guild.create_role(
+                    name=str(item["name"]).strip()[:80],
+                    color=_parse_hex_color(item.get("color")),
+                    hoist=True,
+                    reason="تعديل ذكي",
+                )
+                role_map[r.id] = r
+                done_count += 1
+            elif op == "rename_role" and item.get("id") and me and me.guild_permissions.manage_roles:
+                r = role_map.get(int(item["id"]))
+                if r and not r.is_default() and not r.managed and r < me.top_role:
+                    kw = {}
+                    if item.get("new_name"):
+                        kw["name"] = str(item["new_name"]).strip()[:80]
+                    if item.get("color"):
+                        kw["color"] = _parse_hex_color(item.get("color"))
+                    if kw:
+                        await r.edit(**kw, reason="تعديل ذكي")
+                        done_count += 1
+            elif op == "delete_role" and item.get("id") and me and me.guild_permissions.manage_roles:
+                r = role_map.get(int(item["id"]))
+                if r and not r.is_default() and not r.managed and r < me.top_role:
+                    await r.delete(reason="تعديل ذكي")
+                    done_count += 1
+            await asyncio.sleep(0.32)
+        except Exception as e:
+            failed_count += 1
+            print(f"[سيرفر-AI] op {op} err: {e!r}"[:140])
+
+    summary = f"✅ تم تنفيذ **{done_count}** عملية ذكية على سيرفر **{guild.name}**" + (f" (تخطّيت {failed_count} لعدم الصلاحية)" if failed_count else "")
+    print(f"[سيرفر-AI] smart_edit done={done_count} failed={failed_count} | req={instruction[:60]}")
+    return done_count > 0, summary
+
 BOT_TOOLS = types.Tool(
     function_declarations=[
         types.FunctionDeclaration(
@@ -1597,11 +1762,22 @@ BOT_TOOLS = types.Tool(
             ),
         ),
         types.FunctionDeclaration(
+            name="get_server_overview",
+            description=(
+                "جلب كل تفاصيل السيرفر الحالية بالكامل: اسم السيرفر، عدد الأعضاء، كل الأقسام، كل الرومات الكتابية والصوتية ومنو صاعد بيها، وكل الرتب. "
+                "استدعِ هذه الأداة عندما يسأل المستخدم عن السيرفر أو روماته أو رتبه أو قبل التعديل المخصص."
+            ),
+            parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        ),
+        types.FunctionDeclaration(
             name="manage_server",
             description=(
-                "ترتيب وتعديل وبناء كامل السيرفر بالذكاء الاصطناعي (للمطور والمشرفين فقط): "
-                "organize (ترتيب وتزيين وتنظيم كامل السيرفر الحالي بالذكاء بدون حذف الرسائل)، "
-                "build_theme (بناء أقسام ورومات ورتب جديدة كاملة حسب ثيم مثل گيمنگ/سوالف/متجر)، "
+                "ترتيب وتعديل وبناء كامل السيرفر بالذكاء الاصطناعي حسب أي طلب صوتي (للمطور والأدمن فقط): "
+                "smart_edit (تنفيذ أي طلب مخصص على السيرفر بذكاء بعد قراءة كامل السيرفر)، "
+                "organize (حذف القديم وإعادة تصميم كامل السيرفر بشكل أجمل)، "
+                "build_theme (إضافة أقسام ورومات ورتب لثيم جديد)، "
+                "give_role / remove_role (إعطاء أو سحب رتبة من عضو)، "
+                "rename_server (تغيير اسم السيرفر)، "
                 "create_category، create_text، create_voice، create_role، rename_channel، delete_channel."
             ),
             parameters=types.Schema(
@@ -1609,13 +1785,14 @@ BOT_TOOLS = types.Tool(
                 properties={
                     "action": types.Schema(
                         type=types.Type.STRING,
-                        description="organize أو build_theme أو create_category أو create_text أو create_voice أو create_role أو rename_channel أو delete_channel",
+                        description="smart_edit أو organize أو build_theme أو give_role أو remove_role أو rename_server أو create_category أو create_text أو create_voice أو create_role أو rename_channel أو delete_channel",
                     ),
-                    "theme": types.Schema(type=types.Type.STRING, description="وصف الثيم أو أسلوب الترتيب المطلوب (مثال: سيرفر گيمنگ عراقي فخم)"),
-                    "name": types.Schema(type=types.Type.STRING, description="اسم الروم أو القسم أو الرتبة المطلوب إنشاؤها أو تعديلها"),
-                    "new_name": types.Schema(type=types.Type.STRING, description="الاسم الجديد عند rename_channel"),
+                    "theme": types.Schema(type=types.Type.STRING, description="الطلب المخصص أو وصف الثيم/الترتيب المطلوب"),
+                    "name": types.Schema(type=types.Type.STRING, description="اسم الروم أو القسم أو الرتبة أو العضو"),
+                    "new_name": types.Schema(type=types.Type.STRING, description="الاسم الجديد عند rename_channel أو rename_server"),
+                    "role_name": types.Schema(type=types.Type.STRING, description="اسم الرتبة عند give_role أو remove_role"),
                     "category_name": types.Schema(type=types.Type.STRING, description="اسم القسم الذي يُوضع فيه الروم الجديد (اختياري)"),
-                    "color_hex": types.Schema(type=types.Type.STRING, description="لون الرتبة بصيغة HEX مثل #FF5733 (اختياري مع create_role)"),
+                    "color_hex": types.Schema(type=types.Type.STRING, description="لون الرتبة بصيغة HEX مثل #FF5733 (اختياري)"),
                 },
                 required=["action"],
             ),
@@ -2601,6 +2778,16 @@ class VoiceSession:
                     combined_notes.append(n)
         guild = getattr(self.vc, "guild", None)
         if guild:
+            cat_names = [c.name for c in guild.categories[:10]]
+            role_names = [r.name for r in reversed(guild.roles) if not r.is_default()][:12]
+            ctx += (
+                f"\nبنية السيرفر: {guild.member_count} عضو، "
+                f"{len(guild.text_channels)} روم كتابي، {len(guild.voice_channels)} روم صوتي."
+            )
+            if cat_names:
+                ctx += f" الأقسام: {'، '.join(cat_names)}."
+            if role_names:
+                ctx += f" الرتب: {'، '.join(role_names)}."
             mem = get_guild_memories(guild.id)
             notes = mem.get(name)
             if not notes:
@@ -3007,6 +3194,16 @@ class VoiceSession:
         )
         guild = getattr(self.vc, "guild", None)
         if guild:
+            cat_names = [c.name for c in guild.categories[:10]]
+            role_names = [r.name for r in reversed(guild.roles) if not r.is_default()][:12]
+            ctx += (
+                f"\nبنية السيرفر: {guild.member_count} عضو، "
+                f"{len(guild.text_channels)} روم كتابي، {len(guild.voice_channels)} روم صوتي."
+            )
+            if cat_names:
+                ctx += f" الأقسام: {'، '.join(cat_names)}."
+            if role_names:
+                ctx += f" الرتب: {'، '.join(role_names)}."
             mem = get_guild_memories(guild.id)
             if mem:
                 mem_lines = "; ".join(f"{k}: {', '.join(v)}" for k, v in list(mem.items())[:15])
@@ -3594,6 +3791,13 @@ class VoiceSession:
                 "instruction": "گول بجملة عراقية قصيرة جداً إنك صممت الصورة وعرضتها بالروم.",
             }
 
+        if name == "get_server_overview":
+            if not guild:
+                return {"status": "error", "reason": "السيرفر غير متاح"}
+            snap = _build_server_snapshot(guild)
+            print(f"[سيرفر-AI] get_server_overview on {guild.name}: cats={len(snap['categories'])} roles={len(snap['roles'])}")
+            return snap
+
         if name == "manage_server":
             self._tool_updated_status = True
             if not guild:
@@ -3608,15 +3812,27 @@ class VoiceSession:
             if not is_admin:
                 return {"status": "denied", "instruction": "اعتذر بلطف وگول إن ترتيب وتعديل السيرفر فقط للمطور أو الأدمن."}
 
-            action = str(args.get("action", "organize")).lower().strip()
+            action = str(args.get("action", "smart_edit")).lower().strip()
             theme = str(args.get("theme", "")).strip()
             item_name = str(args.get("name", "")).strip()
             new_name = str(args.get("new_name", "")).strip()
+            role_name = str(args.get("role_name", "")).strip()
             cat_name = str(args.get("category_name", "")).strip()
             color_hex = str(args.get("color_hex", "")).strip()
 
             if self.beeps_enabled:
                 self._play_audio(CMD_BEEP)
+
+            if action == "smart_edit":
+                req_txt = theme or item_name or self.recent_input_text.strip()
+                self.set_status(f"🧠 جاري تنفيذ التعديل الذكي على السيرفر: {req_txt[:60]}...")
+                self.is_generating_image = True
+                try:
+                    ok, msg = await _ai_smart_edit_server(guild, req_txt, active_vc=getattr(self.vc, "channel", None))
+                finally:
+                    self.is_generating_image = False
+                self.set_status(msg[:450])
+                return {"status": "ok" if ok else "error", "summary": msg, "instruction": "بلّغ المستخدم بجملة عراقية قصيرة إنك نفّذت التعديل المطلوب على السيرفر."}
 
             if action == "organize":
                 self.set_status("🏗️ جاري حذف القديم وإعادة تصميم السيرفر بشكل أنيق...")
@@ -3639,6 +3855,34 @@ class VoiceSession:
                 return {"status": "ok" if ok else "error", "summary": msg, "instruction": "بلّغ المستخدم بجملة عراقية قصيرة إنك بنيت ورتّبت أقسام ورومات السيرفر."}
 
             try:
+                if action == "rename_server" and (new_name or item_name):
+                    target_n = (new_name or item_name)[:100]
+                    await guild.edit(name=target_n, reason="أمر صوتي بالذكاء الاصطناعي")
+                    self.set_status(f"✏️ تم تغيير اسم السيرفر إلى **{target_n}**")
+                    return {"status": "ok", "new_server_name": target_n}
+
+                if action in ("give_role", "remove_role") and item_name and role_name:
+                    mq = _norm_ar(item_name)
+                    rq = _norm_ar(role_name)
+                    target_r = next((r for r in guild.roles if not r.is_default() and (rq in _norm_ar(r.name) or _norm_ar(r.name) in rq)), None)
+                    if not target_r:
+                        return {"status": "not_found", "reason": "ما لگيت هاي الرتبة بالسيرفر"}
+                    cand_ms = list(guild.members)
+                    for vc_ch in guild.voice_channels:
+                        for m in vc_ch.members:
+                            if m not in cand_ms:
+                                cand_ms.append(m)
+                    target_m = next((m for m in cand_ms if not m.bot and (mq in _norm_ar(m.display_name) or mq in _norm_ar(m.name) or _norm_ar(m.display_name) in mq)), None)
+                    if not target_m:
+                        return {"status": "not_found", "reason": "ما لگيت هذا العضو بالسيرفر"}
+                    if action == "give_role":
+                        await target_m.add_roles(target_r, reason="أمر صوتي من المطور/الأدمن")
+                        self.set_status(f"🏷️ تم إعطاء **{target_m.display_name}** رتبة **{target_r.name}**")
+                        return {"status": "ok", "action": "given", "member": target_m.display_name, "role": target_r.name}
+                    else:
+                        await target_m.remove_roles(target_r, reason="أمر صوتي من المطور/الأدمن")
+                        self.set_status(f"🏷️ تم سحب رتبة **{target_r.name}** من **{target_m.display_name}**")
+                        return {"status": "ok", "action": "removed", "member": target_m.display_name, "role": target_r.name}
                 cat_obj = None
                 if cat_name:
                     cn = _norm_ar(cat_name)
@@ -4537,6 +4781,30 @@ async def setup_server_cmd(
         color=color,
     )
     emb.set_footer(text="ALSHKA AI • AI Server Architect")
+    try:
+        await interaction.followup.send(embed=emb, ephemeral=True)
+    except Exception:
+        pass
+
+
+@bot.tree.command(name="server_ai", description="نفّذ أي طلب ذكي على السيرفر (تعديل، ترتيب، رومات، رتب، خصوصية) بحرية كاملة")
+@app_commands.guild_only()
+@app_commands.describe(request="اكتب طلبك بالعربي أو العراقي (مثلاً: رتّب الرومات الصوتية وسوي قسم خاص للإدارة وزخرف الرتب)")
+async def server_ai_cmd(interaction: discord.Interaction, request: str):
+    is_admin = interaction.user.id == OWNER_ID or (
+        isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
+    )
+    if not is_admin:
+        return await interaction.response.send_message("🔒 هذا الأمر للمطور أو الأدمن فقط.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    active_vc = getattr(interaction.guild.voice_client, "channel", None) if interaction.guild.voice_client else None
+    ok, summary = await _ai_smart_edit_server(interaction.guild, request.strip(), active_vc=active_vc)
+    emb = discord.Embed(
+        title="🧠 التعديل الذكي للسيرفر",
+        description=f"> {request[:250]}\n\n{summary}",
+        color=discord.Color.green() if ok else discord.Color.red(),
+    )
+    emb.set_footer(text="ALSHKA AI • Smart Server Manager")
     try:
         await interaction.followup.send(embed=emb, ephemeral=True)
     except Exception:
