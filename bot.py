@@ -303,9 +303,11 @@ def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, w
         "7) set_timer: اذا طلبوا منك تضبط مؤقت او منبه بعد مدة معينة (ثواني او دقايق). "
         "8) update_game_score: لإدارة الألعاب والمسابقات الثقافية وحساب نقاط اللاعبين بالروم. "
         "9) change_bot_settings: لتغيير إعدادات البوت (الصوت لبنت أو رجالي، اللهجة/الأسلوب، مدة السكوت، نغمات التنبيه، وضع النداء، أو حماية المغادرة). "
-        "10) play_youtube: اذا طلبوا منك تشغيل أغنية أو فيديو من يوتيوب (مثل: شغل، شغلي، حط أغنية، اسمعني، شغل فيديو). لا تغني بدالها، شغّلها بالأداة فوراً. "
-        "11) stop_youtube: اذا طلبوا منك توقف الأغنية أو تطفيها أو تسكت الموسيقى (مثل: وقف الأغنية، طفي الأغنية، اوقف الموسيقى، ستوب). "
+        "10) play_youtube: اذا طلبوا منك تشغيل أغنية أو فيديو بالاسم أو الوصف. لا تغني بدالها، شغّلها بالأداة فوراً. "
+        "11) stop_youtube: اذا طلبوا منك توقف أو تطفي الأغنية. "
+        "12) control_music: للتحكم الكامل بصوت وتشغيل الأغنية (إيقاف مؤقت pause، استئناف resume، رفع الصوت volume_up، خفض الصوت volume_down، أو تعيين نسبة صوت set_volume مثل 30 أو 80 أو 100). "
         "وعندك أيضاً بحث جوجل المباشر للأخبار والطقس والمباريات والمعلومات الحديثة. "
+        "استجب بسرعة وذكاء وبجمل قصيرة جداً (جملة وحدة مختصرة) بدون إطالة. "
         "مهم جداً — التعرّف الذكي على المتحدثين والأصوات: "
         "قبل كل جملة تسمعها بالروم راح توصلك ملاحظة بصيغة [المتحدث الآن: الاسم | الصفة | نبرة الصوت | الذاكرة]. "
         "هذا هو الشخص الحقيقي اللي دا يحجي وياك الآن! "
@@ -356,104 +358,6 @@ def _matches_wake(text: str, target: str = "علشكا") -> bool:
     return any(v in t or v in t_ns or v in t_dedup for v in variants)
 
 
-def _matches_leave(text: str) -> bool:
-    if not text:
-        return False
-    t = _norm_ar(text)
-    phrases = (
-        "غادر",
-        "اطلع من الروم",
-        "اطلعي من الروم",
-        "اخرج من الروم",
-        "اخرجي من الروم",
-        "اترك الروم",
-        "اتركي الروم",
-        "انزل من الروم",
-        "انزلي من الروم",
-        "اطلع برا",
-        "اطلعي برا",
-        "طلع من الروم",
-        "طلعي من الروم",
-        "خروج من الروم",
-        "leave",
-    )
-    return any(p in t for p in phrases)
-
-
-def _matches_stop(text: str) -> bool:
-    if not text:
-        return False
-    t = _norm_ar(text)
-    phrases = ("اسكت", "اسكتي", "سكت", "سكتي", "خلص", "كافي", "انهاء المحادثه", "اغلق المحادثه", "وقف كلام", "وقفي كلام", "stop")
-    return any(p in t for p in phrases)
-
-
-def _matches_stop_music(text: str) -> bool:
-    if not text:
-        return False
-    t = _norm_ar(text)
-    phrases = (
-        "وقف الاغنيه",
-        "وقفي الاغنيه",
-        "اوقف الاغنيه",
-        "طفي الاغنيه",
-        "سكت الاغنيه",
-        "سكتي الاغنيه",
-        "سكر الاغنيه",
-        "سكري الاغنيه",
-        "اقفل الاغنيه",
-        "وقف الموسيقي",
-        "وقفي الموسيقي",
-        "طفي الموسيقي",
-        "وقف اليوتيوب",
-        "طفي اليوتيوب",
-        "وقف الصوت",
-        "ستوب اغنيه",
-        "طفي الاغاني",
-        "وقف الاغاني",
-        "وقفي الاغاني",
-        "سكت الاغاني",
-        "سكتي الاغاني",
-        "stop music",
-        "stop song",
-    )
-    return any(p in t for p in phrases)
-
-
-def _detect_volume_cmd(text: str) -> tuple[str, float] | None:
-    """كشف أوامر التحكم الكامل بالصوت: رفع/خفض/تعيين نسبة/أعلى/أوطى."""
-    if not text:
-        return None
-    import re
-    t = _norm_ar(text)
-    if any(k in t for k in ("صوت", "الصوت", "volume", "vol")):
-        m = re.search(r"(\d{1,3})", t)
-        if m:
-            pct = max(10, min(150, int(m.group(1))))
-            return ("set", pct / 100.0)
-    if any(k in t for k in ("فول صوت", "اعلي شي", "اقصي صوت", "فل صوت", "max volume")):
-        return ("set", 1.2)
-    if any(k in t for k in ("اهدئ صوت", "اهدي صوت", "صوت خفيف", "صوت هادي")):
-        return ("set", 0.3)
-    if any(k in t for k in ("علي الصوت", "ارفع الصوت", "زيد الصوت", "عالي الصوت", "صوت اعلي", "volume up")):
-        return ("delta", 0.2)
-    if any(k in t for k in ("وطي الصوت", "ناصي الصوت", "خفض الصوت", "نزل الصوت", "قلل الصوت", "صوت اقل", "volume down")):
-        return ("delta", -0.2)
-    return None
-
-
-def _detect_pause_resume(text: str) -> str | None:
-    """كشف أوامر الإيقاف المؤقت والاستئناف للأغنية."""
-    if not text:
-        return None
-    t = _norm_ar(text)
-    if any(k in t for k in ("وقف مؤقت", "ايقاف مؤقت", "ستوب مؤقت", "بوز", "pause")):
-        return "pause"
-    if any(k in t for k in ("كمل الاغنيه", "استئناف", "استأنف", "رجع الاغنيه", "كملها", "شغلها", "resume")):
-        return "resume"
-    return None
-
-
 def _matches_play_trigger(text: str) -> bool:
     """التحقق من وجود أمر تشغيل حقيقي من شخص (حتى لا تغيّر كلمات الأغنية المسربة الأغنية)."""
     if not text:
@@ -465,21 +369,6 @@ def _matches_play_trigger(text: str) -> bool:
         "بدل الاغنيه", "بدلي الاغنيه", "اريد اغنيه", "play",
     )
     return any(k in t for k in triggers)
-
-
-def _detect_voice_switch(text: str) -> str | None:
-    """كشف أوامر تغيير الصوت بالصوت المباشر (بنت / شاب)."""
-    if not text:
-        return None
-    t = _norm_ar(text)
-    triggers = ("غير الصوت", "غير صوت", "حول الصوت", "حول صوت", "بدل الصوت", "بدل صوت", "حول الى", "حول الي", "صير", "رجع صوت", "رجع الصوت")
-    if not any(tr in t for tr in triggers):
-        return None
-    if any(k in t for k in ("بنت", "بنيه", "نسائ", "انثي", "اليكسا", "الكسا")):
-        return "بنت"
-    if any(k in t for k in ("شاب", "ولد", "رجال", "رجل", "ذكر", "علشكا", "علشكه")):
-        return "شاب"
-    return None
 
 
 class _ConvoClosed(Exception):
@@ -651,10 +540,32 @@ BOT_TOOLS = types.Tool(
         types.FunctionDeclaration(
             name="stop_youtube",
             description=(
-                "إيقاف الأغنية أو فيديو اليوتيوب المشغّل حالياً بالروم الصوتي. "
-                "استدعِ هذه الأداة عندما يقول المستخدم: وقف الأغنية، طفي الأغنية، سكت الأغنية، اوقف الموسيقى، سكر اليوتيوب، أو ستوب."
+                "إيقاف الأغنية المشغّلة حالياً بالروم الصوتي بشكل كامل "
+                "(عندما يطلب المستخدم إيقاف أو إطفاء أو تسكيت الأغنية)."
             ),
             parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        ),
+        types.FunctionDeclaration(
+            name="control_music",
+            description=(
+                "التحكم الكامل بصوت وتشغيل الأغنية الحالية بالذكاء الاصطناعي: "
+                "إيقاف مؤقت (pause)، استئناف (resume)، رفع الصوت (volume_up)، خفض الصوت (volume_down)، "
+                "أو ضبط الصوت على نسبة محددة (set_volume من 10 إلى 150)."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "action": types.Schema(
+                        type=types.Type.STRING,
+                        description="الإجراء: pause أو resume أو volume_up أو volume_down أو set_volume",
+                    ),
+                    "volume_percent": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="نسبة الصوت من 10 إلى 150 (مطلوبة فقط مع set_volume)",
+                    ),
+                },
+                required=["action"],
+            ),
         ),
     ],
 )
@@ -672,7 +583,7 @@ def build_live_config(
     tools = [BOT_TOOLS]
     if use_search:
         tools.append(types.Tool(google_search=types.GoogleSearch()))
-    return types.LiveConnectConfig(
+    cfg_kwargs = dict(
         response_modalities=["AUDIO"],
         system_instruction=sys_text,
         tools=tools,
@@ -687,6 +598,17 @@ def build_live_config(
             sliding_window=types.SlidingWindow()
         ),
     )
+    # تسريع استجابة واستيعاب Gemini Live (اكتشاف انتهاء الكلام خلال 400ms)
+    try:
+        cfg_kwargs["realtime_input_config"] = types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(
+                end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
+                silence_duration_ms=400,
+            )
+        )
+    except Exception:
+        pass
+    return types.LiveConnectConfig(**cfg_kwargs)
 
 FRAME_BYTES = 3840  # 20ms من 48kHz ستيريو 16-bit
 
@@ -1909,9 +1831,11 @@ class VoiceSession:
         while True:
             try:
                 chunk = await asyncio.wait_for(self.queue.get(), timeout=0.02)
-                # إرسال هوية المتحدث وبصمة صوته للذكاء الاصطناعي فوراً قبل/أثناء بداية كلامه
+                # إرسال هوية المتحدث وبصمة صوته بشكل غير حاجز حتى لا يتأخر الصوت أبداً
                 if ended or (self.last_speaker_id is not None and self.last_speaker_id != self._last_ai_speaker_uid):
-                    await self._notify_speaker_to_ai(session, force=(self.last_speaker_id != self._last_ai_speaker_uid))
+                    asyncio.create_task(
+                        self._notify_speaker_to_ai(session, force=(self.last_speaker_id != self._last_ai_speaker_uid))
+                    )
                 last_audio = time.monotonic()
                 ended = False
                 await session.send_realtime_input(
@@ -1921,8 +1845,8 @@ class VoiceSession:
                 if ended:
                     continue
                 gap = time.monotonic() - last_audio
-                if gap < 1.0:
-                    # نكمل نرسل سكوت حتى Gemini يعرف انك خلصت كلام
+                if gap < 0.45:
+                    # 450ms سكوت فقط لسرعة استيعاب ورد فوري
                     await session.send_realtime_input(
                         audio=types.Blob(data=silence, mime_type="audio/pcm;rate=16000")
                     )
@@ -1936,8 +1860,8 @@ class VoiceSession:
         guild = getattr(self.vc, "guild", None)
         caller_uid, caller_name = self._pick_caller()
 
-        # أثناء تشغيل الأغنية: نمنع أي أداة غير أدوات الأغاني حتى ما تتأثر بكلمات الأغنية
-        if self.player.is_playing_music() and name not in ("play_youtube", "stop_youtube"):
+        # أثناء تشغيل الأغنية: نسمح فقط بأدوات الأغاني والمغادرة حتى ما تتأثر بكلمات الأغنية
+        if self.player.is_playing_music() and name not in ("play_youtube", "stop_youtube", "control_music", "leave_voice_channel"):
             return {"status": "ignored", "instruction": "لا تتكلم لأن هناك أغنية مشغّلة حالياً."}
 
         if name == "leave_voice_channel":
@@ -2045,6 +1969,31 @@ class VoiceSession:
                 return {"status": "stopped", "instruction": "گول بجملة عراقية قصيرة جداً تم إيقاف الأغنية."}
             return {"status": "not_playing", "instruction": "گول ماكو أغنية تشتغل حالياً."}
 
+        if name == "control_music":
+            action = str(args.get("action", "")).lower().strip()
+            if not self.player.is_playing_music() and action in ("pause", "resume"):
+                return {"status": "not_playing", "instruction": "گول ماكو أغنية تشتغل حالياً."}
+            if action == "pause":
+                self.player.set_paused(True)
+            elif action == "resume":
+                self.player.set_paused(False)
+            elif action == "volume_up":
+                self.player.music_volume = min(1.50, round(self.player.music_volume + 0.20, 2))
+            elif action == "volume_down":
+                self.player.music_volume = max(0.10, round(self.player.music_volume - 0.20, 2))
+            elif action == "set_volume":
+                pct = max(10, min(150, int(args.get("volume_percent", 60))))
+                self.player.music_volume = round(pct / 100.0, 2)
+            else:
+                return {"status": "error", "reason": "إجراء غير معروف"}
+            if self.beeps_enabled:
+                self._play_audio(CMD_BEEP)
+            self.allow_music_reply = True
+            self.schedule_panel_refresh()
+            vol_pct = int(self.player.music_volume * 100)
+            print(f"[موسيقى-AI] action={action} vol={vol_pct}% paused={self.player.paused}")
+            return {"status": "ok", "action": action, "volume_percent": vol_pct, "instruction": "تأكيد قصير جداً من كلمة أو كلمتين."}
+
         return {"status": "unknown_tool"}
 
     async def recv_loop(self, session):
@@ -2072,59 +2021,13 @@ class VoiceSession:
                     txt = sc.input_transcription.text
                     print("[سمعتك]", txt)
                     self.recent_input_text = (self.recent_input_text + " " + txt)[-200:]
-                    # أثناء تشغيل الأغنية: استجب فقط لأوامر الأغاني (إيقاف، مؤقت/كمل، رفع/خفض/تعيين الصوت، تشغيل أغنية ثانية) وتجاهل أي كلام ثاني
-                    if self.player.is_playing_music():
-                        if _matches_stop_music(self.recent_input_text):
-                            self.stop_youtube_music()
-                            self.recent_input_text = ""
-                            continue
-                        pr = _detect_pause_resume(self.recent_input_text)
-                        if pr is not None:
-                            self.player.set_paused(pr == "pause")
-                            if self.beeps_enabled:
-                                self._play_audio(CMD_BEEP)
-                            print(f"[موسيقى] {'إيقاف مؤقت' if pr == 'pause' else 'استئناف'}")
-                            self.schedule_panel_refresh()
-                            self.recent_input_text = ""
-                            continue
-                        vol_cmd = _detect_volume_cmd(self.recent_input_text)
-                        if vol_cmd is not None:
-                            kind, val = vol_cmd
-                            if kind == "set":
-                                self.player.music_volume = max(0.10, min(1.50, val))
-                            else:
-                                self.player.music_volume = max(0.10, min(1.50, self.player.music_volume + val))
-                            if self.beeps_enabled:
-                                self._play_audio(CMD_BEEP)
-                            print(f"[موسيقى] تم تعديل الصوت إلى {int(self.player.music_volume * 100)}%")
-                            self.schedule_panel_refresh()
-                            self.recent_input_text = ""
-                            continue
-                        continue
-                    wake_on = self._wake_active()
-                    woke = wake_on and _matches_wake(self.recent_input_text, self.wake_word)
-                    if woke:
-                        self.open_convo("wake_word")
-                        await self._notify_speaker_to_ai(session, force=True)
-                    elif not wake_on:
-                        await self._notify_speaker_to_ai(session, force=False)
-                    if (self.convo_open or woke or not wake_on) and _matches_stop(self.recent_input_text):
-                        self.request_close_convo("voice_stop")
-                        continue
-                    if (self.convo_open or woke or not wake_on) and _matches_leave(self.recent_input_text):
-                        self.request_leave("voice_text")
-                    if self.convo_open or woke or not wake_on:
-                        target_gender = _detect_voice_switch(self.recent_input_text)
-                        if target_gender:
-                            caller_uid, _ = self._pick_caller()
-                            if self._is_controller(caller_uid):
-                                res = self.apply_settings_update({"voice": target_gender}, caller_uid=caller_uid)
-                                if res.get("updated"):
-                                    self.recent_input_text = ""
-                                    await self.announcements.put(
-                                        f"گول بجملة عراقية قصيرة جداً إنك حوّلت صوتك وصار اسمك {self.wake_word} هسه."
-                                    )
-                                    continue
+                    # كل الأوامر (موسيقى، صوت، مغادرة، إعدادات، سكوت) ينفذها الذكاء الاصطناعي بالكامل عبر أدواته
+                    # هنا نتحقق فقط من النداء بالاسم (wake_word) عندما يكون وضع النداء مفعّل
+                    if not self.player.is_playing_music():
+                        wake_on = self._wake_active()
+                        woke = wake_on and _matches_wake(self.recent_input_text, self.wake_word)
+                        if woke:
+                            self.open_convo("wake_word")
                 if sc.output_transcription and sc.output_transcription.text:
                     if self._turn_allowed():
                         print("[البوت]", sc.output_transcription.text)
