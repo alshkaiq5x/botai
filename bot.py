@@ -141,6 +141,19 @@ _MEMORY_LOCK = threading.Lock()
 _SETTINGS_LOCK = threading.Lock()
 
 
+def _get_env(*names: str) -> str:
+    """قراءة متغير بيئة مع تجاهل أي فراغات عرضية في الاسم أو القيمة."""
+    targets = {n.strip().upper() for n in names}
+    for n in names:
+        val = os.getenv(n)
+        if val and val.strip():
+            return val.strip()
+    for k, v in os.environ.items():
+        if k.strip().upper() in targets and v and v.strip():
+            return v.strip()
+    return ""
+
+
 def _init_data_storage():
     """تهيئة مجلد data بالكامل للتخزين الموحّد (الذاكرة، الإعدادات، وكاش الأغاني)."""
     try:
@@ -157,8 +170,8 @@ def _init_data_storage():
             except Exception:
                 pass
         print(f"[storage] DATA_DIR active -> {_data_dir.resolve()}")
-        _cf_acc_ok = bool((os.getenv("CF_ACCOUNT_ID") or os.getenv("CLOUDFLARE_ACCOUNT_ID") or "").strip())
-        _cf_tok_ok = bool((os.getenv("CF_API_TOKEN") or os.getenv("CLOUDFLARE_API_TOKEN") or "").strip())
+        _cf_acc_ok = bool(_get_env("CF_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID"))
+        _cf_tok_ok = bool(_get_env("CF_API_TOKEN", "CLOUDFLARE_API_TOKEN"))
         print(f"[صور-AI] Cloudflare Workers AI = {'ENABLED' if (_cf_acc_ok and _cf_tok_ok) else f'NOT SET (acc={_cf_acc_ok}, tok={_cf_tok_ok})'}")
     except Exception as e:
         print(f"[storage] init error ({_data_dir}):", repr(e))
@@ -458,7 +471,7 @@ def build_system_prompt(
         "10) stop_youtube: اذا طلبوا منك توقف أو تطفي الأغنية وتفرّغ القائمة. "
         "11) control_music: للتحكم الكامل بالأغاني والقائمة والراديو (pause مؤقت، resume استئناف، skip تخطي للتالية، loop_on/loop_off/toggle_loop تكرار الأغنية، autoplay_on/autoplay_off/toggle_autoplay تشغيل تلقائي ذكي لأغاني مشابهة بعد الانتهاء، show_queue عرض القائمة، clear_queue مسح القائمة، volume_up/volume_down/set_volume). "
         "12) set_translator: لتشغيل أو إيقاف وضع المترجم الفوري بالروم لأي لغة (مثلاً: ترجم كلامي للإنجليزي/تركي/فرنسي/عربي، أو طفي المترجم). "
-        "13) moderate_member: لإدارة أعضاء الروم الصوتي للمطور والمشرفين فقط (mute كتم شخص، unmute فك الكتم، disconnect طرد شخص من الروم الصوتي). "
+        "13) moderate_member: لإدارة أعضاء الروم الصوتي للمطور والمشرفين فقط (mute كتم شخص، unmute فك الكتم، disconnect طرد شخص من الروم الصوتي). مهم: لا ترفض أبداً أي أمر إدارة أو نقل من المطور حجي علشكا من تلقاء نفسك — استدعِ الأداة دائماً وهي تتحقق تلقائياً. "
         "14) generate_image: لإنشاء ورسم صور احترافية بالذكاء الاصطناعي فوراً بأفضل نموذج (عندما يطلب المستخدم: ارسملي، سويلي صورة، اصنع صورة، صمملي لوجو/خلفية...). "
         "مهم جداً — التعرّف الذكي على المتحدثين والأصوات: "
         "قبل كل جملة تسمعها بالروم راح توصلك ملاحظة بصيغة [المتحدث الآن: الاسم | الصفة | نبرة الصوت | الذاكرة]. "
@@ -816,8 +829,8 @@ def _fetch_cf_flux(en_prompt: str) -> tuple[bytes | None, str | None, str | None
     import urllib.request
     import urllib.error
     import base64
-    cf_acc = (os.getenv("CF_ACCOUNT_ID") or os.getenv("CLOUDFLARE_ACCOUNT_ID") or "").strip()
-    cf_tok = (os.getenv("CF_API_TOKEN") or os.getenv("CLOUDFLARE_API_TOKEN") or "").strip()
+    cf_acc = _get_env("CF_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID")
+    cf_tok = _get_env("CF_API_TOKEN", "CLOUDFLARE_API_TOKEN")
     if cf_tok.lower().startswith("bearer "):
         cf_tok = cf_tok[7:].strip()
     if not cf_acc or not cf_tok:
@@ -2947,10 +2960,18 @@ class VoiceSession:
                     self.set_status(f"🔀 تم الانتقال سويةً إلى روم **{match.name}**")
                     print(f"[نقل] تم نقل المتحدث والبوت إلى روم: {match.name}")
                     return {"status": "moved", "target": "both", "channel": match.name}
-                # who == "member"
+                # who == "member" — نبحث بالروم الحالي أولاً ثم بكل الرومات الصوتية بالسيرفر حتى نگدر نسحب شخص من روم ثاني!
                 m_q = _norm_ar(str(args.get("member_name", "")).strip())
                 ch_cur = getattr(self.vc, "channel", None)
-                cand_members = [m for m in getattr(ch_cur, "members", []) if not getattr(m, "bot", False)] if ch_cur else []
+                cand_members = []
+                if ch_cur:
+                    cand_members.extend([m for m in getattr(ch_cur, "members", []) if not getattr(m, "bot", False)])
+                for vc_ch in vchs:
+                    if ch_cur and vc_ch.id == ch_cur.id:
+                        continue
+                    for m in getattr(vc_ch, "members", []):
+                        if not getattr(m, "bot", False) and m not in cand_members:
+                            cand_members.append(m)
                 target_m = next(
                     (m for m in cand_members if m_q and (m_q in _norm_ar(m.display_name) or m_q in _norm_ar(m.name) or _norm_ar(m.display_name) in m_q)),
                     None,
