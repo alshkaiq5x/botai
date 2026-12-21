@@ -157,8 +157,9 @@ def _init_data_storage():
             except Exception:
                 pass
         print(f"[storage] DATA_DIR active -> {_data_dir.resolve()}")
-        cf_ok = bool(os.getenv("CF_ACCOUNT_ID", "").strip() and os.getenv("CF_API_TOKEN", "").strip())
-        print(f"[صور-AI] Cloudflare Workers AI = {'ENABLED' if cf_ok else 'NOT SET (need CF_ACCOUNT_ID + CF_API_TOKEN)'}")
+        _cf_acc_ok = bool((os.getenv("CF_ACCOUNT_ID") or os.getenv("CLOUDFLARE_ACCOUNT_ID") or "").strip())
+        _cf_tok_ok = bool((os.getenv("CF_API_TOKEN") or os.getenv("CLOUDFLARE_API_TOKEN") or "").strip())
+        print(f"[صور-AI] Cloudflare Workers AI = {'ENABLED' if (_cf_acc_ok and _cf_tok_ok) else f'NOT SET (acc={_cf_acc_ok}, tok={_cf_tok_ok})'}")
     except Exception as e:
         print(f"[storage] init error ({_data_dir}):", repr(e))
 
@@ -811,36 +812,58 @@ def _fetch_hf_flux(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | N
 
 
 def _fetch_cf_flux(en_prompt: str) -> tuple[bytes | None, str | None, str | None]:
-    """بديل مجاني بالكامل بدون بطاقة عبر Cloudflare Workers AI (FLUX.1-schnell — 10,000 عملية مجانية يومياً)."""
+    """بديل مجاني بالكامل بدون بطاقة عبر Cloudflare Workers AI (FLUX.1-schnell — ~200 صورة مجانية يومياً)."""
     import urllib.request
+    import urllib.error
     import base64
-    cf_acc = os.getenv("CF_ACCOUNT_ID", "").strip()
-    cf_tok = os.getenv("CF_API_TOKEN", "").strip()
+    cf_acc = (os.getenv("CF_ACCOUNT_ID") or os.getenv("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+    cf_tok = (os.getenv("CF_API_TOKEN") or os.getenv("CLOUDFLARE_API_TOKEN") or "").strip()
+    if cf_tok.lower().startswith("bearer "):
+        cf_tok = cf_tok[7:].strip()
     if not cf_acc or not cf_tok:
         return None, None, None
-    url = f"https://api.cloudflare.com/client/v4/accounts/{cf_acc}/ai/run/@cf/black-forest-labs/flux-1-schnell"
-    payload = json.dumps({"prompt": en_prompt[:500], "num_steps": 6}).encode("utf-8")
     hdrs = {
         "Authorization": f"Bearer {cf_tok}",
         "Content-Type": "application/json",
         "User-Agent": "Mozilla/5.0",
     }
-    try:
-        req = urllib.request.Request(url, data=payload, headers=hdrs, method="POST")
-        with urllib.request.urlopen(req, timeout=40) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            raw = resp.read()
-            if "json" in ctype:
-                j = json.loads(raw.decode("utf-8", errors="ignore"))
-                b64 = (j.get("result") or {}).get("image")
-                if b64:
-                    raw = base64.b64decode(b64)
-            if raw and len(raw) > 2000:
-                return raw, "FLUX.1-schnell (Cloudflare Free)", None
-            return None, None, "Cloudflare empty image"
-    except Exception as e:
-        print(f"[صور-AI] Cloudflare err: {e!r}"[:160])
-        return None, None, f"Cloudflare: {e}"
+    cf_models = [
+        ("@cf/black-forest-labs/flux-1-schnell", {"prompt": en_prompt[:500], "steps": 4}, "FLUX.1-schnell (Cloudflare)"),
+        ("@cf/stabilityai/stable-diffusion-xl-base-1.0", {"prompt": en_prompt[:500]}, "SDXL (Cloudflare)"),
+    ]
+    last_err = None
+    for mdl_id, body, label in cf_models:
+        url = f"https://api.cloudflare.com/client/v4/accounts/{cf_acc}/ai/run/{mdl_id}"
+        payload = json.dumps(body).encode("utf-8")
+        try:
+            req = urllib.request.Request(url, data=payload, headers=hdrs, method="POST")
+            with urllib.request.urlopen(req, timeout=40) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                raw = resp.read()
+                if "json" in ctype:
+                    j = json.loads(raw.decode("utf-8", errors="ignore"))
+                    b64 = (j.get("result") or {}).get("image")
+                    if b64:
+                        raw = base64.b64decode(b64)
+                    else:
+                        last_err = f"{label}: {str(j.get('errors') or j)[:120]}"
+                        print(f"[صور-AI] {last_err}")
+                        continue
+                if raw and len(raw) > 2000:
+                    return raw, label, None
+                last_err = f"{label}: empty image"
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", errors="ignore")[:140]
+            except Exception:
+                pass
+            last_err = f"Cloudflare HTTP {e.code}: {detail or e.reason}"
+            print(f"[صور-AI] {last_err}")
+        except Exception as e:
+            last_err = f"Cloudflare: {e}"
+            print(f"[صور-AI] {last_err[:160]}")
+    return None, None, last_err
 
 
 def _fetch_aihorde_fallback(en_prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes | None, str | None, str | None]:
@@ -996,7 +1019,7 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
         print(f"[صور-AI] تم الإنشاء بنجاح عبر {cf_mdl} ({len(cf_bytes)} bytes)")
         return cf_bytes, cf_mdl, None
     if cf_err:
-        errors.append(cf_err[:90])
+        errors.insert(0, cf_err[:120])
 
     # 3) احتياط Hugging Face (عند توفر HF_TOKEN)
     hf_bytes, hf_mdl, hf_err = await asyncio.to_thread(_fetch_hf_flux, en_prompt, ar)
@@ -1023,7 +1046,7 @@ async def _generate_ai_image(prompt: str, aspect_ratio: str = "1:1") -> tuple[by
     if horde_err:
         errors.append(f"AIHorde: {horde_err[:80]}")
 
-    return None, None, " | ".join(errors[-2:])[:220] or "تعذّر إنشاء الصورة حالياً"
+    return None, None, " | ".join(errors[:2])[:220] or "تعذّر إنشاء الصورة حالياً"
 
 BOT_TOOLS = types.Tool(
     function_declarations=[
@@ -2241,7 +2264,10 @@ class VoiceSession:
         if not name:
             return
         now = time.monotonic()
-        if not force and uid == self._last_ai_speaker_uid and (now - self._last_ai_speaker_at) < 8.0:
+        # منع التكرار السريع (حد أدنى 1.5 ثانية بين أي إشعارين، و 10 ثواني لنفس المتحدث)
+        if uid == self._last_ai_speaker_uid and (now - self._last_ai_speaker_at) < 10.0:
+            return
+        if (now - self._last_ai_speaker_at) < 1.5:
             return
         hint = self._build_speaker_hint(uid, name)
         if not hint:
@@ -2819,11 +2845,12 @@ class VoiceSession:
         while True:
             try:
                 chunk = await asyncio.wait_for(self.queue.get(), timeout=0.02)
-                # إرسال هوية المتحدث وبصمة صوته بشكل غير حاجز حتى لا يتأخر الصوت أبداً
-                if ended or (self.last_speaker_id is not None and self.last_speaker_id != self._last_ai_speaker_uid):
-                    asyncio.create_task(
-                        self._notify_speaker_to_ai(session, force=(self.last_speaker_id != self._last_ai_speaker_uid))
-                    )
+                # إرسال هوية المتحدث وبصمة صوته بشكل غير حاجز مع حماية من التكرار عند وجود أكثر من شخص
+                now_ts = time.monotonic()
+                if (now_ts - self._last_ai_speaker_at) >= 1.5 and (
+                    ended or (self.last_speaker_id is not None and self.last_speaker_id != self._last_ai_speaker_uid)
+                ):
+                    asyncio.create_task(self._notify_speaker_to_ai(session))
                 last_audio = time.monotonic()
                 ended = False
                 await session.send_realtime_input(
