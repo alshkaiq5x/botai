@@ -145,6 +145,7 @@ DEFAULT_SETTINGS = {
     "wake_mode": bool(WAKE_WORD),
     "wake_word": WAKE_WORD,
     "only_owner": True,
+    "welcome_enabled": True,
 }
 
 
@@ -287,7 +288,12 @@ CMD_BEEP = _make_chime((523.25, 659.25, 783.99), 0.05, 0.16)  # نغمة تنف�
 TIMER_BEEP = _make_chime((880.0, 1175.0, 880.0, 1175.0), 0.09, 0.20)  # نغمة انتهاء المؤقت
 
 
-def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, wake_word: str = "علشكا") -> str:
+def build_system_prompt(
+    style_key: str = "عراقي",
+    wake_mode: bool = True,
+    wake_word: str = "علشكا",
+    translator_lang: str = "",
+) -> str:
     style_desc = VOICE_STYLES.get(style_key, VOICE_STYLES["عراقي"])
     s = (
         f"انت {wake_word}، مساعد وصديق ذكي جداً تفهم أي كلام أو قصد يحجيه الشخص بالذكاء الاصطناعي وتتكلم مثل بشر حقيقي داخل روم صوتي بدسكورد. "
@@ -307,10 +313,12 @@ def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, w
         "6) remember_user و get_memories: لحفظ وتذكر معلومات الأشخاص بالسيرفر (اسمهم، لعبتهم المفضلة، لقبهم، اهتماماتهم). "
         "7) set_timer: اذا طلبوا منك تضبط مؤقت او منبه بعد مدة معينة (ثواني او دقايق). "
         "8) update_game_score: لإدارة الألعاب والمسابقات الثقافية وحساب نقاط اللاعبين بالروم. "
-        "9) change_bot_settings: لتغيير إعدادات البوت (الصوت لبنت أو رجالي، اللهجة/الأسلوب، مدة السكوت، نغمات التنبيه، وضع النداء، أو حماية المغادرة). "
-        "10) play_youtube: اذا طلبوا منك تشغيل أغنية أو موسيقى أو فيديو بالاسم أو الوصف أو المزاج. لا تغني بدالها، شغّلها بالأداة فوراً. "
-        "11) stop_youtube: اذا طلبوا منك توقف أو تطفي الأغنية. "
-        "12) control_music: للتحكم الكامل بصوت وتشغيل الأغنية (إيقاف مؤقت pause، استئناف resume، رفع الصوت volume_up، خفض الصوت volume_down، أو تعيين نسبة صوت set_volume مثل 30 أو 80 أو 100). "
+        "9) change_bot_settings: لتغيير إعدادات البوت (الصوت لبنت أو رجالي، اللهجة/الأسلوب، مدة السكوت، نغمات التنبيه، وضع النداء، الترحيب التلقائي، أو حماية المغادرة). "
+        "10) play_youtube: لتشغيل أغنية فوراً أو إضافتها لقائمة الانتظار (add_to_queue=true إذا طلب إضافتها للقائمة أو بعد الحالية). لا تغني بدالها، شغّلها بالأداة فوراً. "
+        "11) stop_youtube: اذا طلبوا منك توقف أو تطفي الأغنية وتفرّغ القائمة. "
+        "12) control_music: للتحكم الكامل بالأغاني والقائمة (pause مؤقت، resume استئناف، skip تخطي للتالية، loop_on/loop_off/toggle_loop تكرار الأغنية، show_queue عرض القائمة، clear_queue مسح القائمة، volume_up/volume_down/set_volume). "
+        "13) set_translator: لتشغيل أو إيقاف وضع المترجم الفوري بالروم لأي لغة (مثلاً: ترجم كلامي للإنجليزي/تركي/فرنسي/عربي، أو طفي المترجم). "
+        "14) moderate_member: لإدارة أعضاء الروم الصوتي للمطور والمشرفين فقط (mute كتم شخص، unmute فك الكتم، disconnect طرد شخص من الروم الصوتي). "
         "مهم جداً — التعرّف الذكي على المتحدثين والأصوات: "
         "قبل كل جملة تسمعها بالروم راح توصلك ملاحظة بصيغة [المتحدث الآن: الاسم | الصفة | نبرة الصوت | الذاكرة]. "
         "هذا هو الشخص الحقيقي اللي دا يحجي وياك الآن! "
@@ -321,9 +329,15 @@ def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, w
         "مهم جداً — التمييز بين اليوتيوب وكلام البشر: "
         "ميّز بذكاء بين كلام الشخص الحقيقي وبين صوت الأغاني أو اليوتيوب أو الفيديوهات اللي تشتغل بالخلفية أو بالروم. "
         "اذا سمعت غناء أو كلمات أغنية أو صوت فيديو/يوتيوب يشتغل من مايك أحد أو بالخلفية، لا ترد عليه أبداً ولا تعامله كسؤال موجّه الك. "
-        "وأثناء ما تكون أنت مشغّل أغنية بالروم: لا ترد ولا تتكلم بأي موضوع ثاني نهائياً — استجب فقط للأوامر اللي تخص الأغاني (تشغيل أغنية ثانية، إيقاف، مؤقت، استئناف، رفع/خفض الصوت) أو المغادرة."
+        "وأثناء ما تكون أنت مشغّل أغنية بالروم: لا ترد ولا تتكلم بأي موضوع ثاني نهائياً — استجب فقط للأوامر اللي تخص الأغاني (تشغيل/إضافة، تخطي، تكرار، إيقاف، مؤقت، استئناف، رفع/خفض الصوت) أو المغادرة."
     )
-    if wake_word and wake_mode:
+    if translator_lang:
+        s += (
+            f" وضع المترجم الفوري مفعّل الآن إلى لغة ({translator_lang}): "
+            f"أي جملة يحجيها الشخص الآن ترجمها فوراً وانطق الترجمة فقط بلغة ({translator_lang}) بدون شرح أو مقدمات، "
+            "إلا إذا طلب منك إيقاف المترجم (استدعِ set_translator مع enabled=false)."
+        )
+    elif wake_word and wake_mode:
         w_norm = _norm_ar(wake_word)
         if w_norm == "اليكسا":
             vars_str = "(اليكسا، اليكسة، أليكسا، Alexa)"
@@ -525,42 +539,48 @@ BOT_TOOLS = types.Tool(
                     "beeps_enabled": types.Schema(type=types.Type.BOOLEAN, description="تفعيل أو إيقاف نغمة التنبيه"),
                     "wake_mode": types.Schema(type=types.Type.BOOLEAN, description="true لنظام النداء (علشكا فقط)، false للرد على كل الكلام"),
                     "admin_only_leave": types.Schema(type=types.Type.BOOLEAN, description="تفعيل أو إيقاف حماية المغادرة للمشرفين فقط"),
+                    "welcome_enabled": types.Schema(type=types.Type.BOOLEAN, description="تفعيل أو إيقاف الترحيب التلقائي بالأشخاص الصاعدين للروم"),
                 },
             ),
         ),
         types.FunctionDeclaration(
             name="play_youtube",
             description=(
-                "بحث وتشغيل أغنية أو فيديو من يوتيوب بالروم الصوتي بدون الحاجة للتسجيل أو الكوكيز. "
-                "استدعِ هذه الأداة عندما يطلب المستخدم: شغل أغنية، شغلي، حط أغنية، اسمعني، شغل فيديو، أو أي طلب لتشغيل موسيقى/يوتيوب."
+                "بحث وتشغيل أغنية أو فيديو بالروم الصوتي أو إضافتها لقائمة الانتظار. "
+                "استخدم add_to_queue=true إذا طلب المستخدم إضافة الأغنية للقائمة أو تشغيلها بعد الحالية."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
-                properties={"query": types.Schema(type=types.Type.STRING, description="اسم الأغنية، الفنان، أو عنوان الفيديو المطلوب تشغيله")},
+                properties={
+                    "query": types.Schema(type=types.Type.STRING, description="اسم الأغنية، الفنان، أو عنوان الفيديو المطلوب تشغيله"),
+                    "add_to_queue": types.Schema(type=types.Type.BOOLEAN, description="true لإضافتها لقائمة الانتظار بعد الحالية، false للتشغيل فوراً"),
+                },
                 required=["query"],
             ),
         ),
         types.FunctionDeclaration(
             name="stop_youtube",
             description=(
-                "إيقاف الأغنية المشغّلة حالياً بالروم الصوتي بشكل كامل "
-                "(عندما يطلب المستخدم إيقاف أو إطفاء أو تسكيت الأغنية)."
+                "إيقاف الأغنية المشغّلة حالياً بالروم الصوتي وتفريغ قائمة الانتظار بشكل كامل "
+                "(عندما يطلب المستخدم إيقاف أو إطفاء أو تسكيت الأغاني)."
             ),
             parameters=types.Schema(type=types.Type.OBJECT, properties={}),
         ),
         types.FunctionDeclaration(
             name="control_music",
             description=(
-                "التحكم الكامل بصوت وتشغيل الأغنية الحالية بالذكاء الاصطناعي: "
-                "إيقاف مؤقت (pause)، استئناف (resume)، رفع الصوت (volume_up)، خفض الصوت (volume_down)، "
-                "أو ضبط الصوت على نسبة محددة (set_volume من 10 إلى 150)."
+                "التحكم الكامل بصوت وتشغيل الأغاني وقائمة الانتظار: "
+                "إيقاف مؤقت (pause)، استئناف (resume)، تخطي للأغنية التالية (skip)، "
+                "تشغيل/إيقاف/تبديل التكرار (loop_on / loop_off / toggle_loop)، "
+                "عرض القائمة (show_queue)، مسح القائمة (clear_queue)، "
+                "رفع الصوت (volume_up)، خفض الصوت (volume_down)، أو ضبط الصوت (set_volume من 10 إلى 150)."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "action": types.Schema(
                         type=types.Type.STRING,
-                        description="الإجراء: pause أو resume أو volume_up أو volume_down أو set_volume",
+                        description="الإجراء: pause أو resume أو skip أو loop_on أو loop_off أو toggle_loop أو show_queue أو clear_queue أو volume_up أو volume_down أو set_volume",
                     ),
                     "volume_percent": types.Schema(
                         type=types.Type.INTEGER,
@@ -568,6 +588,36 @@ BOT_TOOLS = types.Tool(
                     ),
                 },
                 required=["action"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="set_translator",
+            description=(
+                "تشغيل أو إيقاف وضع المترجم الفوري الصوتي بالروم. "
+                "استدعِ هذه الأداة عندما يطلب المستخدم ترجمة كلامه الفوري إلى لغة أخرى (مثل الإنجليزية، التركية، الفرنسية، العربية) أو إيقاف المترجم."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "enabled": types.Schema(type=types.Type.BOOLEAN, description="true لتشغيل المترجم الفوري، false لإيقافه"),
+                    "target_language": types.Schema(type=types.Type.STRING, description="اللغة المطلوب الترجمة إليها (مثل: إنجليزي، تركي، فرنسي، عربي)"),
+                },
+                required=["enabled"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="moderate_member",
+            description=(
+                "إدارة أعضاء الروم الصوتي بالصوت (للمطور والمشرفين فقط): "
+                "كتم شخص (mute)، فك الكتم عن شخص (unmute)، أو طرد/فصل شخص من الروم الصوتي (disconnect)."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "action": types.Schema(type=types.Type.STRING, description="mute للكتم، unmute لفك الكتم، disconnect للطرد من الروم الصوتي"),
+                    "member_name": types.Schema(type=types.Type.STRING, description="اسم الشخص المطلوب تطبيق الإجراء عليه بالروم"),
+                },
+                required=["action", "member_name"],
             ),
         ),
     ],
@@ -581,8 +631,14 @@ def build_live_config(
     use_search: bool = True,
     wake_mode: bool = True,
     wake_word: str = "علشكا",
+    translator_lang: str = "",
 ) -> types.LiveConnectConfig:
-    sys_text = build_system_prompt(style_key, wake_mode=wake_mode, wake_word=wake_word) + ("\n" + room_context if room_context else "")
+    sys_text = build_system_prompt(
+        style_key,
+        wake_mode=wake_mode,
+        wake_word=wake_word,
+        translator_lang=translator_lang,
+    ) + ("\n" + room_context if room_context else "")
     tools = [BOT_TOOLS]
     if use_search:
         tools.append(types.Tool(google_search=types.GoogleSearch()))
@@ -632,6 +688,14 @@ class PlaybackSource(discord.AudioSource):
         self.paused: bool = False
         self.duck_until: float = 0.0
         self._music_gen: int = 0
+        self._natural_end: bool = False
+
+    def consume_natural_end(self) -> bool:
+        with self.lock:
+            if self._natural_end and self.yt_proc is None and not self.music_buf:
+                self._natural_end = False
+                return True
+            return False
 
     def duck_for_human(self, seconds: float = 1.4):
         self.duck_until = max(self.duck_until, time.monotonic() + seconds)
@@ -738,6 +802,7 @@ class PlaybackSource(discord.AudioSource):
             self.yt_temp_file = local_file
             self.yt_title = title
             self.paused = False
+            self._natural_end = False
             self.music_buf.clear()
             self.empty_reads = 0
 
@@ -777,12 +842,15 @@ class PlaybackSource(discord.AudioSource):
                         self.yt_proc = None
                         self.yt_dl_proc = None
                         self.yt_title = ""
+                        if total_bytes > 0:
+                            self._natural_end = True
 
         threading.Thread(target=_pump, daemon=True).start()
 
     def stop_music(self):
         with self.lock:
             self._music_gen += 1
+            self._natural_end = False
             proc = self.yt_proc
             dl_proc = self.yt_dl_proc
             self.yt_proc = None
@@ -790,6 +858,7 @@ class PlaybackSource(discord.AudioSource):
             self.yt_temp_file = None
             self.yt_title = ""
             self.paused = False
+            self._natural_end = False
             self.music_buf.clear()
         for p in (proc, dl_proc):
             if p is not None:
@@ -1208,9 +1277,16 @@ class VoiceSession:
         self.admin_only_leave: bool = bool(cfg.get("admin_only_leave", ADMIN_ONLY_LEAVE))
         self.beeps_enabled: bool = bool(cfg.get("beeps_enabled", True))
         self.only_owner: bool = bool(cfg.get("only_owner", True))
+        self.welcome_enabled: bool = bool(cfg.get("welcome_enabled", True))
         default_ww = "اليكسا" if self.voice_name in FEMALE_VOICES else WAKE_WORD
         self.wake_word: str = str(cfg.get("wake_word") or default_ww)
         self.wake_mode: bool = bool(cfg.get("wake_mode", bool(WAKE_WORD)))
+        self.translator_lang: str = ""
+        self.music_queue: list[str] = []
+        self.current_music_query: str = ""
+        self.loop_song: bool = False
+        self._empty_since: float | None = None
+        self._live_session = None
         self.scores: dict[str, int] = {}
         self.active_timers: list[asyncio.Task] = []
         self.convo_open: bool = False
@@ -1325,6 +1401,9 @@ class VoiceSession:
         if args.get("beeps_enabled") is not None:
             updates["beeps_enabled"] = bool(args["beeps_enabled"])
 
+        if args.get("welcome_enabled") is not None:
+            updates["welcome_enabled"] = bool(args["welcome_enabled"])
+
         if args.get("wake_mode") is not None:
             updates["wake_mode"] = bool(args["wake_mode"])
             need_reconnect = True
@@ -1351,6 +1430,7 @@ class VoiceSession:
             sess.admin_only_leave = bool(saved.get("admin_only_leave", ADMIN_ONLY_LEAVE))
             sess.beeps_enabled = bool(saved.get("beeps_enabled", True))
             sess.only_owner = bool(saved.get("only_owner", True))
+            sess.welcome_enabled = bool(saved.get("welcome_enabled", True))
             sess.wake_mode = bool(saved.get("wake_mode", bool(WAKE_WORD)))
             if need_reconnect:
                 sess.reconnect_requested = True
@@ -1507,6 +1587,9 @@ class VoiceSession:
         if self.only_owner:
             if uid is not None and not self._is_controller(uid):
                 return False
+        # في وضع المترجم الفوري: نترجم كل جملة مباشرة بدون اشتراط تكرار الاسم
+        if self.translator_lang:
+            return True
         # نظام النداء الذكي: يرد إذا ناداه بالاسم، أو إذا المحادثة مفتوحة أصلاً مع نفس الشخص
         if self._wake_active():
             if self.turn_woke:
@@ -1574,6 +1657,7 @@ class VoiceSession:
             self.pending_audio.clear()
             self.allow_music_reply = True
             self.player.start_music(stream_url, title or query, http_headers=hdrs)
+            self.current_music_query = query
             if not self.vc.is_playing() and self._ensure_dave_ready():
                 self.vc.play(self.player)
             print(f"[يوتيوب] جاري تشغيل: {title}")
@@ -1584,9 +1668,13 @@ class VoiceSession:
             self.player.stop_music()
             return False, str(e)
 
-    def stop_youtube_music(self) -> bool:
+    def stop_youtube_music(self, clear_queue: bool = True) -> bool:
         was_playing = self.player.is_playing_music()
         self.player.stop_music()
+        self.current_music_query = ""
+        if clear_queue:
+            self.music_queue.clear()
+            self.loop_song = False
         if was_playing:
             self._last_music_stopped_at = time.monotonic()
             self.allow_music_reply = True
@@ -1595,6 +1683,84 @@ class VoiceSession:
             print("[يوتيوب] تم إيقاف الأغنية")
             self.set_status("⏹️ تم إيقاف الأغنية")
         return was_playing
+
+    async def enqueue_or_play(self, query: str, force_queue: bool = False) -> tuple[bool, str, bool]:
+        """تشغيل الأغنية فوراً أو إضافتها لقائمة الانتظار. يرجع (ok, info, was_queued)."""
+        if force_queue and (self.player.is_playing_music() or self.is_fetching_music):
+            self.music_queue.append(query)
+            pos = len(self.music_queue)
+            if self.beeps_enabled:
+                self._play_audio(CMD_BEEP)
+            self.set_status(f"➕ تمت الإضافة للقائمة (#{pos}): {query[:65]}")
+            print(f"[قائمة الأغاني] أضيفت (#{pos}): {query}")
+            return True, f"تمت الإضافة لقائمة الانتظار رقم {pos}: {query}", True
+        ok, info = await self.play_youtube_query(query)
+        return ok, info, False
+
+    async def skip_music(self) -> tuple[bool, str]:
+        """تخطي الأغنية الحالية وتشغيل التالية من القائمة."""
+        if self.music_queue:
+            next_q = self.music_queue.pop(0)
+            ok, info = await self.play_youtube_query(next_q)
+            if ok:
+                return True, info
+            return False, info
+        was = self.stop_youtube_music(clear_queue=False)
+        if was:
+            self.set_status("⏭️ تم التخطي — قائمة الانتظار فارغة")
+            return True, "تم التخطي وماكو أغاني ثانية بالقائمة."
+        return False, "ماكو أغنية تشتغل حالياً."
+
+    async def _on_song_finished(self):
+        if self.is_fetching_music or not self.vc.is_connected():
+            return
+        if self.loop_song and self.current_music_query:
+            print(f"[تكرار] إعادة تشغيل: {self.current_music_query}")
+            await self.play_youtube_query(self.current_music_query)
+            return
+        if self.music_queue:
+            next_q = self.music_queue.pop(0)
+            print(f"[قائمة الأغاني] تشغيل التالية تلقائياً: {next_q}")
+            await self.play_youtube_query(next_q)
+            return
+        self.current_music_query = ""
+        self.set_status("⏹️ انتهت الأغنية — جاهز للاستماع")
+
+    async def set_translator_mode(self, enabled: bool, target_language: str = "إنجليزي") -> str:
+        lang = (target_language or "إنجليزي").strip() if enabled else ""
+        self.translator_lang = lang
+        if self.beeps_enabled:
+            self._play_audio(WAKE_BEEP if lang else CLOSE_BEEP)
+        if lang:
+            self.set_status(f"🌍 وضع المترجم الفوري شغّال -> {lang}")
+            print(f"[مترجم] تم التفعيل إلى: {lang}")
+            if self._live_session is not None:
+                try:
+                    await self._live_session.send_client_content(
+                        turns=types.Content(
+                            role="user",
+                            parts=[types.Part(text=f"[تحديث نظام: تم تفعيل وضع المترجم الفوري الآن إلى ({lang}). من هذه اللحظة ترجم كل جملة تسمعها فوراً وانطق الترجمة فقط بلغة ({lang}) بدون مقدمات.]")],
+                        ),
+                        turn_complete=False,
+                    )
+                except Exception:
+                    pass
+            return lang
+        else:
+            self.set_status("🌍 تم إيقاف وضع المترجم الفوري")
+            print("[مترجم] تم الإيقاف")
+            if self._live_session is not None:
+                try:
+                    await self._live_session.send_client_content(
+                        turns=types.Content(
+                            role="user",
+                            parts=[types.Part(text="[تحديث نظام: تم إيقاف وضع المترجم الفوري. ارجع لوضع المحادثة الطبيعي.]")],
+                        ),
+                        turn_complete=False,
+                    )
+                except Exception:
+                    pass
+            return ""
 
     def _flush_pending(self):
         if self.pending_audio:
@@ -1712,8 +1878,10 @@ class VoiceSession:
                     use_search=self.use_search,
                     wake_mode=self.wake_mode,
                     wake_word=self.wake_word,
+                    translator_lang=self.translator_lang,
                 )
                 async with CLIENTS[version].aio.live.connect(model=model, config=live_cfg) as session:
+                    self._live_session = session
                     self.connected_ok = True
                     print(f"[5] Gemini Live session started with {model} ({version})")
                     if not self.greeted:
@@ -1772,6 +1940,7 @@ class VoiceSession:
                         self.model_idx += 1  # جرب الموديل التالي
                         print("-> trying next model/api version")
                 self.player.clear()
+                self._live_session = None
                 await asyncio.sleep(1)
             if should_leave:
                 return
@@ -1790,6 +1959,21 @@ class VoiceSession:
     async def convo_watchdog(self):
         while True:
             await asyncio.sleep(0.5)
+            # تشغيل الأغنية التالية من القائمة أو تكرار الحالية عند انتهاء الأغنية طبيعياً
+            if self.player.consume_natural_end():
+                asyncio.create_task(self._on_song_finished())
+            # مغادرة تلقائية إذا فرغ الروم الصوتي لمدة 60 ثانية لتوفير رصيد Gemini
+            ch = getattr(self.vc, "channel", None)
+            if ch is not None and not self.leave_requested:
+                humans = [m for m in getattr(ch, "members", []) if not getattr(m, "bot", False)]
+                if not humans:
+                    if self._empty_since is None:
+                        self._empty_since = time.monotonic()
+                    elif time.monotonic() - self._empty_since >= 60.0:
+                        print("[مغادرة تلقائية] الروم الصوتي فارغ منذ 60 ثانية -> خروج تلقائي")
+                        raise _LeaveRoom()
+                else:
+                    self._empty_since = None
             if self.leave_requested:
                 elapsed = time.monotonic() - self.leave_requested_at
                 # نعطي البوت فرصة يخلص جملة الوداع (بحد أقصى 4 ثواني) ثم نغادر
@@ -1982,15 +2166,19 @@ class VoiceSession:
             query = str(args.get("query", "")).strip()
             if not query:
                 return {"status": "error", "reason": "اسم الأغنية أو الرابط فارغ"}
+            add_to_queue = bool(args.get("add_to_queue", False))
             self._tool_updated_status = True
-            ok, title_or_err = await self.play_youtube_query(query)
+            ok, title_or_err, was_queued = await self.enqueue_or_play(query, force_queue=add_to_queue)
             if not ok:
                 return {"status": "error", "reason": title_or_err}
+            if was_queued:
+                self.allow_music_reply = True
+                return {"status": "queued", "position": len(self.music_queue), "query": query, "instruction": f"گول بجملة قصيرة جداً إنك ضفت ({query}) لقائمة الانتظار رقم {len(self.music_queue)}."}
             return {"status": "playing", "title": title_or_err, "instruction": f"گول بجملة قصيرة جداً إنك شغّلت ({title_or_err})."}
 
         if name == "stop_youtube":
             self._tool_updated_status = True
-            stopped = self.stop_youtube_music()
+            stopped = self.stop_youtube_music(clear_queue=True)
             recently_stopped = (time.monotonic() - self._last_music_stopped_at) < 5.0
             if stopped or recently_stopped:
                 self.allow_music_reply = True
@@ -2000,6 +2188,30 @@ class VoiceSession:
         if name == "control_music":
             self._tool_updated_status = True
             action = str(args.get("action", "")).lower().strip()
+            if action == "skip":
+                self.allow_music_reply = True
+                ok, info = await self.skip_music()
+                return {"status": "skipped" if ok else "empty", "info": info, "instruction": f"تأكيد قصير جداً: {info}"}
+            if action in ("loop_on", "loop_off", "toggle_loop"):
+                if action == "loop_on":
+                    self.loop_song = True
+                elif action == "loop_off":
+                    self.loop_song = False
+                else:
+                    self.loop_song = not self.loop_song
+                if self.beeps_enabled:
+                    self._play_audio(CMD_BEEP)
+                self.allow_music_reply = True
+                self.set_status("🔁 تم تفعيل تكرار الأغنية" if self.loop_song else "🔁 تم إيقاف التكرار")
+                return {"status": "ok", "loop": self.loop_song, "instruction": "تأكيد قصير جداً بحالة التكرار."}
+            if action == "show_queue":
+                self.allow_music_reply = True
+                return {"status": "ok", "current": self.player.yt_title, "queue": self.music_queue[:10], "loop": self.loop_song}
+            if action == "clear_queue":
+                self.music_queue.clear()
+                self.allow_music_reply = True
+                self.set_status("🗑️ تم مسح قائمة الانتظار")
+                return {"status": "ok", "instruction": "تأكيد قصير جداً تم مسح القائمة."}
             if not self.player.is_playing_music() and action in ("pause", "resume"):
                 return {"status": "not_playing", "instruction": "گول ماكو أغنية تشتغل حالياً."}
             if action == "pause":
@@ -2027,6 +2239,65 @@ class VoiceSession:
                 self.set_status(f"🔊 تم تعديل صوت الأغاني إلى {vol_pct}%")
             print(f"[موسيقى-AI] action={action} vol={vol_pct}% paused={self.player.paused}")
             return {"status": "ok", "action": action, "volume_percent": vol_pct, "instruction": "تأكيد قصير جداً من كلمة أو كلمتين."}
+
+        if name == "set_translator":
+            self._tool_updated_status = True
+            enabled = bool(args.get("enabled", True))
+            lang = str(args.get("target_language", "إنجليزي")).strip() or "إنجليزي"
+            active_lang = await self.set_translator_mode(enabled, lang)
+            if active_lang:
+                return {
+                    "status": "enabled",
+                    "target_language": active_lang,
+                    "instruction": f"گول بجملة قصيرة جداً إن المترجم الفوري شغّال إلى ({active_lang})، وبعدها أي كلام تسمعه ترجمه مباشرة.",
+                }
+            return {"status": "disabled", "instruction": "گول بجملة قصيرة جداً تم إيقاف المترجم الفوري."}
+
+        if name == "moderate_member":
+            self._tool_updated_status = True
+            if not self._is_authorized_to_leave(caller_uid):
+                return {"status": "denied", "instruction": "اعتذر بلطف وگول إن إدارة أعضاء الروم فقط للمطور أو المشرفين."}
+            action = str(args.get("action", "")).lower().strip()
+            target_q = _norm_ar(str(args.get("member_name", "")).strip())
+            ch = getattr(self.vc, "channel", None)
+            if not ch or not target_q:
+                return {"status": "error", "reason": "اسم الشخص غير واضح"}
+            members = [m for m in getattr(ch, "members", []) if not getattr(m, "bot", False)]
+            target = next(
+                (
+                    m for m in members
+                    if target_q in _norm_ar(m.display_name)
+                    or target_q in _norm_ar(m.name)
+                    or _norm_ar(m.display_name) in target_q
+                ),
+                None,
+            )
+            if not target:
+                return {"status": "not_found", "available": [m.display_name for m in members]}
+            if target.id == OWNER_ID:
+                return {"status": "denied", "instruction": "گول بابتسامة ما أگدر أسوي هالإجراء على المطور."}
+            try:
+                if action == "mute":
+                    await target.edit(mute=True, reason="أمر صوتي من المشرف/المطور")
+                    self.set_status(f"🔇 تم كتم **{target.display_name}** بالروم")
+                    print(f"[إدارة] تم كتم {target.display_name}")
+                    return {"status": "ok", "action": "muted", "member": target.display_name}
+                elif action == "unmute":
+                    await target.edit(mute=False, reason="أمر صوتي من المشرف/المطور")
+                    self.set_status(f"🔊 تم فك الكتم عن **{target.display_name}**")
+                    print(f"[إدارة] تم فك الكتم عن {target.display_name}")
+                    return {"status": "ok", "action": "unmuted", "member": target.display_name}
+                elif action == "disconnect":
+                    await target.move_to(None, reason="أمر صوتي من المشرف/المطور")
+                    self.set_status(f"👢 تم فصل **{target.display_name}** من الروم الصوتي")
+                    print(f"[إدارة] تم فصل {target.display_name}")
+                    return {"status": "ok", "action": "disconnected", "member": target.display_name}
+                return {"status": "error", "reason": "إجراء غير معروف"}
+            except discord.Forbidden:
+                self.set_status("❌ البوت ما عنده صلاحية كتم/نقل الأعضاء بالسيرفر")
+                return {"status": "forbidden", "instruction": "گول للأسف رتبة البوت بالسيرفر ما بيها صلاحية كتم أو نقل الأعضاء."}
+            except Exception as e:
+                return {"status": "error", "reason": repr(e)}
 
         return {"status": "unknown_tool"}
 
@@ -2126,6 +2397,24 @@ class Bot(discord.Client):
         except Exception as e:
             print("Global clear error:", repr(e))
 
+    async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+        if member.bot:
+            return
+        sess = self.session_objs.get(member.guild.id)
+        if not sess or not sess.vc.is_connected():
+            return
+        bot_ch = getattr(sess.vc, "channel", None)
+        if bot_ch is None:
+            return
+        # ترحيب تلقائي بأي شخص يصعد للروم الصوتي
+        if after.channel == bot_ch and before.channel != bot_ch:
+            if sess.welcome_enabled and not sess.player.is_playing_music():
+                print(f"[ترحيب] صعد {member.display_name} للروم")
+                sess.set_status(f"👋 نورت الروم يا **{member.display_name}**!")
+                await sess.announcements.put(
+                    f"صعد الآن شخص جديد للروم الصوتي اسمه ({member.display_name}). رحّب بيه بجملة عراقية قصيرة ولطيفة جداً."
+                )
+
 
 bot = Bot()
 
@@ -2144,9 +2433,9 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         pass
 
 
-class PlaySongModal(discord.ui.Modal, title="🎵 تشغيل أغنية من يوتيوب"):
+class PlaySongModal(discord.ui.Modal, title="🎵 تشغيل أو إضافة أغنية"):
     query = discord.ui.TextInput(
-        label="اسم الأغنية أو رابط يوتيوب",
+        label="اسم الأغنية أو الرابط (تنضاف للقائمة إذا أكو أغنية شغّالة)",
         placeholder="مثال: سيف نبيل عشك موت",
         required=True,
         max_length=150,
@@ -2161,9 +2450,14 @@ class PlaySongModal(discord.ui.Modal, title="🎵 تشغيل أغنية من ي�
         if not sess:
             return await interaction.response.send_message("البوت مو موجود بروم صوتي حالياً.", ephemeral=True)
         await interaction.response.defer(ephemeral=True)
-        ok, info = await sess.play_youtube_query(str(self.query.value).strip())
+        q = str(self.query.value).strip()
+        should_queue = sess.player.is_playing_music() or sess.is_fetching_music
+        ok, info, was_queued = await sess.enqueue_or_play(q, force_queue=should_queue)
         if ok:
-            await interaction.followup.send(f"🎵 جاري تشغيل: **{info}**", ephemeral=True)
+            if was_queued:
+                await interaction.followup.send(f"➕ تمت الإضافة للقائمة (#{len(sess.music_queue)}): **{q}** — اضغط ⏭️ للتخطي فوراً.", ephemeral=True)
+            else:
+                await interaction.followup.send(f"🎵 جاري تشغيل: **{info}**", ephemeral=True)
         else:
             await interaction.followup.send(f"❌ ما گدرت أشغّل الأغنية: `{info}`", ephemeral=True)
 
@@ -2185,17 +2479,29 @@ class ControlPanelView(discord.ui.View):
         only_owner = sess.only_owner if sess else bool(cfg.get("only_owner", True))
         wake_word = sess.wake_word if sess else str(cfg.get("wake_word", WAKE_WORD))
         wake_mode = sess.wake_mode if sess else bool(cfg.get("wake_mode", True))
+        welcome_on = sess.welcome_enabled if sess else bool(cfg.get("welcome_enabled", True))
         playing = bool(sess and sess.player.is_playing_music())
         is_paused = bool(sess and sess.player.paused)
+        loop_on = bool(sess and sess.loop_song)
+        has_next = bool(sess and (playing or sess.music_queue))
+        trans_lang = sess.translator_lang if sess else ""
 
         self.btn_pause_yt.label = "▶️ كمل" if is_paused else "⏸️ مؤقت"
         self.btn_pause_yt.disabled = not playing
-        self.btn_stop_yt.disabled = not playing
+        self.btn_skip_yt.disabled = not has_next
+        self.btn_stop_yt.disabled = not playing and not bool(sess and sess.music_queue)
+        self.btn_loop_yt.label = "🔁 تكرار: شغّال" if loop_on else "🔁 تكرار"
+        self.btn_loop_yt.style = discord.ButtonStyle.success if loop_on else discord.ButtonStyle.secondary
 
-        self.btn_owner_mode.label = "👑 الرد: المطور" if only_owner else "👥 الرد: الكل"
+        self.btn_owner_mode.label = "👑 المطور" if only_owner else "👥 الكل"
         self.btn_owner_mode.style = discord.ButtonStyle.danger if only_owner else discord.ButtonStyle.success
         self.btn_voice_toggle.label = f"🎭 {wake_word}"
-        self.btn_wake_toggle.label = "🎙️ النداء: بالاسم" if wake_mode else "🎙️ النداء: مفتوح"
+        self.btn_wake_toggle.label = "🎙️ بالاسم" if wake_mode else "🎙️ مفتوح"
+
+        self.btn_translator.label = f"🌍 مترجم: {trans_lang[:10]}" if trans_lang else "🌍 مترجم"
+        self.btn_translator.style = discord.ButtonStyle.success if trans_lang else discord.ButtonStyle.secondary
+        self.btn_welcome.label = "👋 ترحيب: شغّال" if welcome_on else "👋 ترحيب: مطفي"
+        self.btn_welcome.style = discord.ButtonStyle.success if welcome_on else discord.ButtonStyle.secondary
 
     def build_embed(self) -> discord.Embed:
         cfg = load_bot_settings()
@@ -2204,6 +2510,8 @@ class ControlPanelView(discord.ui.View):
         wake_word = sess.wake_word if sess else str(cfg.get("wake_word", WAKE_WORD))
         voice = sess.voice_name if sess else str(cfg.get("voice", VOICE))
         wake_mode = sess.wake_mode if sess else bool(cfg.get("wake_mode", True))
+        welcome_on = sess.welcome_enabled if sess else bool(cfg.get("welcome_enabled", True))
+        trans_lang = sess.translator_lang if sess else ""
         vol_pct = int((sess.player.music_volume if sess else 0.60) * 100)
         filled = max(0, min(10, round(vol_pct / 15)))
         vol_bar = "▰" * filled + "▱" * (10 - filled)
@@ -2212,15 +2520,21 @@ class ControlPanelView(discord.ui.View):
         ch_label = ch_name.name if ch_name else "الروم الصوتي"
 
         if sess and sess.player.is_playing_music():
+            loop_badge = " • 🔁 تكرار" if sess.loop_song else ""
             if sess.player.paused:
                 color = discord.Color.gold()
-                music_line = f"⏸️ **متوقفة مؤقتاً**\n`{sess.player.yt_title[:80]}`"
+                music_line = f"⏸️ **متوقفة مؤقتاً**{loop_badge}\n`{sess.player.yt_title[:80]}`"
             else:
                 color = discord.Color.green()
-                music_line = f"▶️ **قيد التشغيل الآن**\n`{sess.player.yt_title[:80]}`"
+                music_line = f"▶️ **قيد التشغيل الآن**{loop_badge}\n`{sess.player.yt_title[:80]}`"
         else:
             color = discord.Color.blurple()
             music_line = "⏹️ لا توجد أغنية مشغّلة حالياً"
+
+        if sess and sess.music_queue:
+            preview = " • ".join(f"`{i+1}. {q[:28]}`" for i, q in enumerate(sess.music_queue[:3]))
+            more = f" (+{len(sess.music_queue) - 3})" if len(sess.music_queue) > 3 else ""
+            music_line += f"\n📋 **قائمة الانتظار ({len(sess.music_queue)}):** {preview}{more}"
 
         emb = discord.Embed(
             title=f"🎛️ لوحة تحكم {wake_word}",
@@ -2232,9 +2546,11 @@ class ControlPanelView(discord.ui.View):
         emb.add_field(name="🎭 الشخصية / الصوت", value=f"**{wake_word}** (`{voice}`)", inline=True)
         emb.add_field(name="👥 وضع الرد", value="👑 المطور فقط" if only_owner else "👥 الجميع", inline=True)
         emb.add_field(name="🎙️ نظام النداء", value="🔒 بالاسم فقط" if wake_mode else "🔓 مفتوح", inline=True)
+        emb.add_field(name="🌍 المترجم الفوري", value=f"🟢 {trans_lang}" if trans_lang else "⚪ مطفي", inline=True)
+        emb.add_field(name="👋 الترحيب التلقائي", value="🟢 شغّال" if welcome_on else "⚪ مطفي", inline=True)
         status_txt = sess.last_status_msg if sess else "🟢 جاهز..."
         emb.add_field(name="💬 آخر رسالة / تحديث", value=status_txt, inline=False)
-        emb.set_footer(text="🔒 رسالة واحدة تتحدّث تلقائياً مع كل أمر • التحكم للمطور أو اللي صعّد البوت")
+        emb.set_footer(text="🔒 رسالة واحدة تتحدّث تلقائياً • خروج تلقائي بعد 60ث إذا فرغ الروم")
         return emb
 
     async def _check_auth(self, interaction: discord.Interaction) -> VoiceSession | None:
@@ -2247,8 +2563,8 @@ class ControlPanelView(discord.ui.View):
             return None
         return sess
 
-    # ── الصف الأول: التحكم الكامل بالأغاني والصوت ──
-    @discord.ui.button(label="🎵 شغّل أغنية", style=discord.ButtonStyle.success, row=0)
+    # ── الصف الأول: التحكم الكامل بالأغاني والقائمة ──
+    @discord.ui.button(label="🎵 شغّل/أضف", style=discord.ButtonStyle.success, row=0)
     async def btn_play_yt(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
@@ -2268,18 +2584,41 @@ class ControlPanelView(discord.ui.View):
         self._sync_labels()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
+    @discord.ui.button(label="⏭️ التالي", style=discord.ButtonStyle.primary, row=0)
+    async def btn_skip_yt(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        await interaction.response.defer()
+        await sess.skip_music()
+        self._sync_labels()
+        await interaction.edit_original_response(embed=self.build_embed(), view=self)
+
     @discord.ui.button(label="⏹️ إيقاف", style=discord.ButtonStyle.danger, row=0)
     async def btn_stop_yt(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
             return
-        stopped = sess.stop_youtube_music()
+        stopped = sess.stop_youtube_music(clear_queue=True)
         self._sync_labels()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
         if not stopped:
             await interaction.followup.send("ماكو أغنية تشتغل حالياً.", ephemeral=True)
 
-    @discord.ui.button(label="🔉 خفض", style=discord.ButtonStyle.secondary, row=0)
+    @discord.ui.button(label="🔁 تكرار", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_loop_yt(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        sess.loop_song = not sess.loop_song
+        if sess.beeps_enabled:
+            sess._play_audio(CMD_BEEP)
+        sess.last_status_msg = "🔁 تم تفعيل تكرار الأغنية" if sess.loop_song else "🔁 تم إيقاف التكرار"
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    # ── الصف الثاني: الصوت وإعدادات البوت والشخصية ──
+    @discord.ui.button(label="🔉 خفض", style=discord.ButtonStyle.secondary, row=1)
     async def btn_vol_down(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
@@ -2290,7 +2629,7 @@ class ControlPanelView(discord.ui.View):
         self._sync_labels()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="🔊 رفع", style=discord.ButtonStyle.secondary, row=0)
+    @discord.ui.button(label="🔊 رفع", style=discord.ButtonStyle.secondary, row=1)
     async def btn_vol_up(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
@@ -2301,8 +2640,7 @@ class ControlPanelView(discord.ui.View):
         self._sync_labels()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    # ── الصف الثاني: إعدادات البوت والشخصية ──
-    @discord.ui.button(label="👑 الرد: المطور", style=discord.ButtonStyle.danger, row=1)
+    @discord.ui.button(label="👑 المطور", style=discord.ButtonStyle.danger, row=1)
     async def btn_owner_mode(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
@@ -2322,7 +2660,7 @@ class ControlPanelView(discord.ui.View):
         self._sync_labels()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="🎙️ النداء: بالاسم", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="🎙️ بالاسم", style=discord.ButtonStyle.secondary, row=1)
     async def btn_wake_toggle(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
@@ -2331,7 +2669,29 @@ class ControlPanelView(discord.ui.View):
         self._sync_labels()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    # ── الصف الثالث: تحكم الجلسة ──
+    # ── الصف الثالث: المترجم، الترحيب، وتحكم الجلسة ──
+    @discord.ui.button(label="🌍 مترجم", style=discord.ButtonStyle.secondary, row=2)
+    async def btn_translator(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        await interaction.response.defer()
+        if sess.translator_lang:
+            await sess.set_translator_mode(False)
+        else:
+            await sess.set_translator_mode(True, "إنجليزي")
+        self._sync_labels()
+        await interaction.edit_original_response(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="👋 ترحيب: شغّال", style=discord.ButtonStyle.success, row=2)
+    async def btn_welcome(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        sess.apply_settings_update({"welcome_enabled": not sess.welcome_enabled}, bypass_auth=True)
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
     @discord.ui.button(label="🔇 اسكت", style=discord.ButtonStyle.secondary, row=2)
     async def btn_quiet(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
@@ -2340,7 +2700,7 @@ class ControlPanelView(discord.ui.View):
         sess.request_close_convo("panel")
         await interaction.response.send_message("🔇 تم إغلاق المحادثة والرجوع لوضع الانتظار.", ephemeral=True)
 
-    @discord.ui.button(label="🚪 خروج من الروم", style=discord.ButtonStyle.danger, row=2)
+    @discord.ui.button(label="🚪 خروج", style=discord.ButtonStyle.danger, row=2)
     async def btn_leave(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
