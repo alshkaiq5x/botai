@@ -445,7 +445,7 @@ def build_system_prompt(
         "1) get_room_info: لمعرفة اسم السيرفر والروم والموجودين حالياً ومنو يتكلم. "
         "2) leave_voice_channel: اذا طلبوا منك المغادرة او الخروج من الروم. "
         "3) close_conversation: اذا كالوا الك اسكت او خلص او كافي حتى تغلق المحادثة وترجع لوضع الانتظار. "
-        "4) move_to_channel: اذا طلبوا منك تنتقل لروم صوتي ثاني بالاسم. "
+        "4) move_to_channel: للنقل بين الرومات الصوتية — انتبه جداً للهدف (target): إذا گالك المتحدث (انقليني/انقلني/اسحبني/وديني لروم ...) فهذا يريد تنقله هو مو البوت -> استخدم target='caller'! وإذا گالك (انقلني وياك/تعال وياي لروم ...) -> target='both'! وإذا گالك (انقل فلان لروم ...) -> target='member' مع member_name! وإذا گالك (انت روح/انتقل لروم ...) -> target='bot'. "
         "5) send_chat_message: اذا طلبوا منك تكتب شي او رابط او كود او ملخص بالشات. "
         "6) remember_user و get_memories و forget_memory: عندك ذاكرة دائمة تحفظ المعلومات عن الأشخاص عبر كل السيرفرات! قاعدة إلزامية: لا تگول أبداً (حفظت/راح أتذكر) بالكلام فقط بدون ما تستدعي أداة remember_user فعلياً! أي شخص يگلك احفظ اسمي / اسمي فلان / لقبي / محافظتي / لعبتي المفضلة / أو أي معلومة عن نفسه، استدعِ remember_user فوراً، وإذا طلب تنسى شي استخدم forget_memory. "
         "7) set_timer: اذا طلبوا منك تضبط مؤقت او منبه بعد مدة معينة (ثواني او دقايق). "
@@ -600,13 +600,24 @@ BOT_TOOLS = types.Tool(
         ),
         types.FunctionDeclaration(
             name="move_to_channel",
-            description="الانتقال إلى روم صوتي آخر بنفس السيرفر حسب اسمه.",
+            description=(
+                "نقل شخص أو البوت إلى روم صوتي آخر بنفس السيرفر. "
+                "استخدم target='caller' إذا طلب المتحدث نقل نفسه (انقلني، انقليني، اسحبني، وديني لروم...)، "
+                "و target='both' إذا طلب نقل نفسه والـبوت سوية (انقلني وياك، تعال وياي)، "
+                "و target='member' لنقل عضو آخر بالاسم، "
+                "و target='bot' لنقل البوت وحده (روح لروم، انتقل لروم)."
+            ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "channel_name": types.Schema(type=types.Type.STRING, description="اسم الروم الصوتي المطلوب الانتقال إليه"),
+                    "target": types.Schema(
+                        type=types.Type.STRING,
+                        description="من يُنقل: caller (المتحدث نفسه)، bot (البوت)، both (الاثنين)، أو member (شخص آخر)",
+                    ),
+                    "member_name": types.Schema(type=types.Type.STRING, description="اسم الشخص المطلوب نقله (فقط عندما target='member')"),
                 },
-                required=["channel_name"],
+                required=["channel_name", "target"],
             ),
         ),
         types.FunctionDeclaration(
@@ -1497,6 +1508,10 @@ class VoiceSession:
             return True
         guild = getattr(self.vc, "guild", None)
         member = guild.get_member(uid) if guild else None
+        if member is None:
+            ch = getattr(self.vc, "channel", None)
+            if ch is not None:
+                member = next((m for m in getattr(ch, "members", []) if m.id == uid), None)
         if member is not None:
             perms = member.guild_permissions
             if perms.administrator or perms.move_members or perms.manage_channels:
@@ -2300,18 +2315,69 @@ class VoiceSession:
 
         if name == "move_to_channel":
             target_q = _norm_ar(str(args.get("channel_name", "")).strip())
+            who = str(args.get("target", "caller")).lower().strip()
+            if who not in ("caller", "bot", "both", "member"):
+                who = "caller"
             if not guild or not target_q:
                 return {"status": "error", "reason": "اسم الروم غير واضح"}
             if not self._is_authorized_to_leave(caller_uid):
-                return {"status": "denied", "reason": "فقط المشرف أو اللي دخّلك يگدر ينقلك لروم ثاني"}
+                return {"status": "denied", "instruction": "اعتذر بلطف وگول إن النقل فقط للمطور أو المشرفين أو اللي صعّدك للروم."}
             vchs = list(guild.voice_channels)
             match = next((c for c in vchs if target_q in _norm_ar(c.name) or _norm_ar(c.name) in target_q), None)
             if not match:
                 return {"status": "not_found", "available": [c.name for c in vchs[:15]]}
+
+            def _find_member_by_uid(uid_val: int | None):
+                if uid_val is None:
+                    return None
+                m = guild.get_member(uid_val)
+                if m is not None:
+                    return m
+                ch_cur = getattr(self.vc, "channel", None)
+                if ch_cur is not None:
+                    return next((x for x in getattr(ch_cur, "members", []) if x.id == uid_val), None)
+                return None
+
             try:
-                await self.vc.move_to(match)
-                print(f"[نقل] تم الانتقال إلى روم: {match.name}")
-                return {"status": "moved", "channel": match.name}
+                self._tool_updated_status = True
+                if who == "bot":
+                    await self.vc.move_to(match)
+                    self.set_status(f"🔀 انتقل البوت إلى روم **{match.name}**")
+                    print(f"[نقل] تم نقل البوت إلى روم: {match.name}")
+                    return {"status": "moved", "target": "bot", "channel": match.name}
+                if who == "caller":
+                    caller_m = _find_member_by_uid(caller_uid)
+                    if caller_m is None or not caller_m.voice:
+                        return {"status": "error", "reason": "ما لگيتك داخل روم صوتي حالياً"}
+                    await caller_m.move_to(match, reason="طلب نقل صوتي")
+                    self.set_status(f"🔀 تم نقل **{caller_m.display_name}** إلى روم **{match.name}**")
+                    print(f"[نقل] تم نقل المتحدث {caller_m.display_name} إلى روم: {match.name}")
+                    return {"status": "moved", "target": caller_m.display_name, "channel": match.name}
+                if who == "both":
+                    caller_m = _find_member_by_uid(caller_uid)
+                    if caller_m is not None and caller_m.voice:
+                        await caller_m.move_to(match, reason="طلب نقل صوتي مع البوت")
+                    await self.vc.move_to(match)
+                    self.set_status(f"🔀 تم الانتقال سويةً إلى روم **{match.name}**")
+                    print(f"[نقل] تم نقل المتحدث والبوت إلى روم: {match.name}")
+                    return {"status": "moved", "target": "both", "channel": match.name}
+                # who == "member"
+                m_q = _norm_ar(str(args.get("member_name", "")).strip())
+                ch_cur = getattr(self.vc, "channel", None)
+                cand_members = [m for m in getattr(ch_cur, "members", []) if not getattr(m, "bot", False)] if ch_cur else []
+                target_m = next(
+                    (m for m in cand_members if m_q and (m_q in _norm_ar(m.display_name) or m_q in _norm_ar(m.name) or _norm_ar(m.display_name) in m_q)),
+                    None,
+                )
+                if target_m is None:
+                    return {"status": "not_found", "available_members": [m.display_name for m in cand_members]}
+                await target_m.move_to(match, reason="طلب نقل صوتي من المشرف")
+                self.set_status(f"🔀 تم نقل **{target_m.display_name}** إلى روم **{match.name}**")
+                print(f"[نقل] تم نقل {target_m.display_name} إلى روم: {match.name}")
+                return {"status": "moved", "target": target_m.display_name, "channel": match.name}
+            except discord.Forbidden:
+                self.set_status("❌ البوت ما عنده صلاحية نقل الأعضاء (Move Members)")
+                return {"status": "forbidden", "instruction": "گول للأسف رتبة البوت ما بيها صلاحية نقل الأعضاء بالسيرفر."}
             except Exception as e:
                 return {"status": "error", "reason": repr(e)}
 
@@ -3066,6 +3132,7 @@ class ControlPanelView(discord.ui.View):
 
 
 @bot.tree.command(name="join", description="ادخل الروم الصوتي وافتح لوحة التحكم")
+@app_commands.guild_only()
 async def join(interaction: discord.Interaction):
     if not interaction.user.voice or not interaction.user.voice.channel:
         return await interaction.response.send_message("ادخل روم صوتي اول.", ephemeral=True)
@@ -3098,6 +3165,7 @@ async def join(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="mode", description="تحديد منو يرد عليه البوت (الكل أو المطور فقط)")
+@app_commands.guild_only()
 @app_commands.choices(
     target=[
         app_commands.Choice(name="👥 الرد على الكل", value="all"),
@@ -3119,6 +3187,7 @@ async def reply_mode(interaction: discord.Interaction, target: app_commands.Choi
 
 
 @bot.tree.command(name="leave", description="اطلع من الروم الصوتي")
+@app_commands.guild_only()
 async def leave(interaction: discord.Interaction):
     vc = interaction.guild.voice_client
     if not vc:
@@ -3137,12 +3206,20 @@ async def leave(interaction: discord.Interaction):
     await interaction.response.send_message("مع السلامة 👋")
 
 
-@bot.tree.command(name="voice", description="تغيير صوت علشكا وحفظه بكامل البوت")
+@bot.tree.command(name="voice", description="تغيير صوت علشكا وحفظه لهذا السيرفر")
+@app_commands.guild_only()
 @app_commands.choices(
     name=[app_commands.Choice(name=v, value=v) for v in AVAILABLE_VOICES]
 )
 async def change_voice(interaction: discord.Interaction, name: app_commands.Choice[str]):
     sess = bot.session_objs.get(interaction.guild.id)
+    is_allowed = (
+        interaction.user.id == OWNER_ID
+        or (sess is not None and sess._is_controller(interaction.user.id))
+        or (isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator)
+    )
+    if not is_allowed:
+        return await interaction.response.send_message("🔒 هذا الأمر للمطور أو اللي صعّد البوت أو المشرفين فقط.", ephemeral=True)
     if sess:
         sess.apply_settings_update({"voice": name.value}, bypass_auth=True)
     else:
@@ -3151,11 +3228,19 @@ async def change_voice(interaction: discord.Interaction, name: app_commands.Choi
 
 
 @bot.tree.command(name="style", description="تغيير لهجة وأسلوب علشكا وحفظه لهذا السيرفر")
+@app_commands.guild_only()
 @app_commands.choices(
     mode=[app_commands.Choice(name=k, value=k) for k in VOICE_STYLES.keys()]
 )
 async def change_style(interaction: discord.Interaction, mode: app_commands.Choice[str]):
     sess = bot.session_objs.get(interaction.guild.id)
+    is_allowed = (
+        interaction.user.id == OWNER_ID
+        or (sess is not None and sess._is_controller(interaction.user.id))
+        or (isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator)
+    )
+    if not is_allowed:
+        return await interaction.response.send_message("🔒 هذا الأمر للمطور أو اللي صعّد البوت أو المشرفين فقط.", ephemeral=True)
     if sess:
         sess.apply_settings_update({"style": mode.value}, bypass_auth=True)
     else:
@@ -3164,6 +3249,7 @@ async def change_style(interaction: discord.Interaction, mode: app_commands.Choi
 
 
 @bot.tree.command(name="protect", description="تفعيل أو إيقاف حماية المغادرة (فقط المشرفين أو اللي دخّله)")
+@app_commands.guild_only()
 @app_commands.choices(
     state=[
         app_commands.Choice(name="تفعيل الحماية (المشرفين فقط)", value="on"),
@@ -3184,6 +3270,7 @@ async def protect(interaction: discord.Interaction, state: app_commands.Choice[s
 
 
 @bot.tree.command(name="settings", description="عرض إعدادات البوت الحالية لهذا السيرفر")
+@app_commands.guild_only()
 async def show_settings(interaction: discord.Interaction):
     cfg = load_bot_settings(guild_id=interaction.guild.id)
     lines = [
@@ -3202,6 +3289,7 @@ async def show_settings(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="memory", description="عرض ذاكرة البوت الدائمة عنك وعن هذا السيرفر")
+@app_commands.guild_only()
 async def show_memory(interaction: discord.Interaction):
     user_mem = get_user_memories(interaction.user.id)
     mem = get_guild_memories(interaction.guild.id)
@@ -3220,6 +3308,7 @@ async def show_memory(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="scores", description="عرض نقاط المسابقة الحالية بالروم")
+@app_commands.guild_only()
 async def show_scores(interaction: discord.Interaction):
     sess = bot.session_objs.get(interaction.guild.id)
     if not sess or not sess.scores:
@@ -3230,6 +3319,7 @@ async def show_scores(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="stats", description="لوحة إحصائيات البوت للمطور")
+@app_commands.guild_only()
 async def bot_stats(interaction: discord.Interaction):
     is_admin = interaction.user.id == OWNER_ID or (
         isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
