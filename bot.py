@@ -1865,7 +1865,7 @@ class VoiceSession:
             return None
         role = "عضو بالروم"
         if uid == OWNER_ID:
-            role = "المطور وصاحب البوت"
+            role = "المطور وصاحب البوت (اسمه بالعراقي: حجي علشكا — ناديه حجي علشكا)"
         elif uid == self.owner_id:
             role = "الشخص اللي صعّدك للروم"
         tone_txt = ""
