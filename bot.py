@@ -1005,6 +1005,20 @@ def _extract_via_pytubefix(query: str) -> tuple[str | None, str | None, dict, st
         return None, None, {}, str(e)
 
 
+def _ytdlp_fast_stream(ydl_opts: dict, target: str) -> tuple[str | None, str | None, dict]:
+    """جلب رابط بث مباشر سريع بدون انتظار تحميل كامل الملف (ممتاز لـ SoundCloud والروابط المباشرة)."""
+    import yt_dlp
+    opts = dict(ydl_opts)
+    opts["noplaylist"] = True
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(target, download=False)
+        stream_url, title, hdrs = _pick_stream_url(info)
+        hdrs.pop("_pipe_url", None)
+        if stream_url:
+            return stream_url, title, hdrs
+    return None, None, {}
+
+
 def _ytdlp_download_local(ydl_opts: dict, target: str) -> tuple[str | None, str | None]:
     """تحميل الصوت عبر yt-dlp لملف مؤقت محلي (يتفادى 403 ومشاكل pipe:0 مع m4a نهائياً)."""
     import yt_dlp
@@ -1090,27 +1104,27 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, dict, st
     if proxy:
         base_opts["proxy"] = proxy
 
-    # 1) إذا كان رابطاً من غير يوتيوب (مثل SoundCloud أو رابط صوتي مباشر)
+    # 1) إذا كان رابطاً من غير يوتيوب (مثل SoundCloud أو رابط صوتي مباشر): بث فوري سريع
     if is_url and not is_yt_url:
         if yt_dlp is None:
             return None, None, {}, "مكتبة yt-dlp غير مثبتة"
         try:
-            fpath, title = _ytdlp_download_local(base_opts, query)
-            if fpath:
-                print(f"[موسيقى] تم التحميل من الرابط المباشر: {title}")
-                return fpath, title or query, {"_local_file": fpath}, None
+            s_url, title, hdrs = _ytdlp_fast_stream(base_opts, query)
+            if s_url:
+                print(f"[موسيقى] بث فوري من الرابط المباشر: {title}")
+                return s_url, title or query, hdrs, None
         except Exception as e:
             return None, None, {}, f"تعذّر تشغيل الرابط: {e}"
         return None, None, {}, "تعذّر استخراج الصوت من هذا الرابط"
 
-    # 2) للبحث بالاسم: نبدأ بـ SoundCloud أولاً (سريع ومباشر بدون كوكيز)
+    # 2) للبحث بالاسم: بث فوري من SoundCloud أولاً (استجابة سريعة بدون انتظار تحميل)
     if not is_url and yt_dlp is not None:
         cleaned = _clean_music_query(query)
         try:
-            fpath, title = _ytdlp_download_local(base_opts, f"scsearch1:{cleaned}")
-            if fpath:
-                print(f"[موسيقى] تم التحميل عبر SoundCloud ({cleaned}): {title}")
-                return fpath, title or cleaned, {"_local_file": fpath}, None
+            s_url, title, hdrs = _ytdlp_fast_stream(base_opts, f"scsearch1:{cleaned}")
+            if s_url:
+                print(f"[موسيقى] بث فوري عبر SoundCloud ({cleaned}): {title}")
+                return s_url, title or cleaned, hdrs, None
         except Exception as e:
             print(f"[موسيقى] SoundCloud لم يجد نتيجة لـ ({cleaned}): {str(e)[:80]}")
 
@@ -1238,6 +1252,7 @@ class VoiceSession:
         self.allow_greeting_audio: bool = False
         self.allow_music_reply: bool = False
         self.is_fetching_music: bool = False
+        self._last_music_stopped_at: float = 0.0
         self._last_ai_speaker_uid: int | None = None
         self._last_ai_speaker_at: float = 0.0
         self.pending_audio: list[bytes] = []
@@ -1531,6 +1546,7 @@ class VoiceSession:
         was_playing = self.player.is_playing_music()
         self.player.stop_music()
         if was_playing:
+            self._last_music_stopped_at = time.monotonic()
             self.allow_music_reply = True
             if self.beeps_enabled:
                 self._play_audio(CLOSE_BEEP)
@@ -1908,8 +1924,10 @@ class VoiceSession:
 
         if name == "stop_youtube":
             stopped = self.stop_youtube_music()
-            if stopped:
-                return {"status": "stopped", "instruction": "گول بجملة قصيرة جداً تم إيقاف الأغنية."}
+            recently_stopped = (time.monotonic() - self._last_music_stopped_at) < 5.0
+            if stopped or recently_stopped:
+                self.allow_music_reply = True
+                return {"status": "stopped", "instruction": "گول بجملة عراقية قصيرة جداً تم إيقاف الأغنية."}
             return {"status": "not_playing", "instruction": "گول ماكو أغنية تشتغل حالياً."}
 
         return {"status": "unknown_tool"}
