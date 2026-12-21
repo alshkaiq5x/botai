@@ -1244,8 +1244,21 @@ async def _ai_organize_server(guild: discord.Guild, theme: str = "", active_vc: 
         except Exception as e:
             print(f"[سيرفر-AI] skip delete cat {old_cat.name}: {e!r}"[:120])
 
-    # 4) إضافة الرتب التنظيمية الملوّنة الناقصة
+    # 4) حذف الرتب القديمة المخصصة (مع الحفاظ على @everyone ورتب البوتات/البوست والأعلى من البوت) ثم إنشاء الرتب الجديدة
+    deleted_roles = 0
     if me and me.guild_permissions.manage_roles:
+        for old_r in list(guild.roles):
+            if old_r.is_default() or old_r.managed:
+                continue
+            if old_r >= me.top_role:
+                continue
+            try:
+                await old_r.delete(reason="تنظيف الرتب القديمة بعد إعادة التصميم بالذكاء")
+                deleted_roles += 1
+                await asyncio.sleep(0.30)
+            except Exception as e:
+                print(f"[سيرفر-AI] skip delete role {old_r.name}: {e!r}"[:120])
+
         existing_roles = {_norm_ar(r.name) for r in guild.roles}
         for rs in (plan.get("roles") or [])[:8]:
             rname = str(rs.get("name", "")).strip()[:80]
@@ -1266,12 +1279,12 @@ async def _ai_organize_server(guild: discord.Guild, theme: str = "", active_vc: 
 
     summary = (
         f"✅ تم تنظيف وإعادة تصميم سيرفر **{guild.name}** بشكل أنيق بالكامل!\n"
-        f"• رومات وأقسام قديمة محذوفة: **{deleted_chans}** روم و **{deleted_cats}** قسم\n"
+        f"• المحذوف القديم: **{deleted_chans}** روم، **{deleted_cats}** قسم، و **{deleted_roles}** رتبة\n"
         f"• أقسام جديدة أنيقة: **{created_cats}**\n"
         f"• رومات جديدة مرتّبة: **{created_chans}**\n"
         f"• رتب ملوّنة جديدة: **{created_roles}**"
     )
-    print(f"[سيرفر-AI] clean rebuild done on {guild.name}: del=({deleted_chans},{deleted_cats}) new=({created_cats},{created_chans},{created_roles})")
+    print(f"[سيرفر-AI] clean rebuild done on {guild.name}: del=({deleted_chans},{deleted_cats},{deleted_roles}) new=({created_cats},{created_chans},{created_roles})")
     if first_new_tc is not None:
         try:
             emb = discord.Embed(title="✨ تم إعادة تصميم السيرفر بالذكاء الاصطناعي", description=summary, color=discord.Color.green())
