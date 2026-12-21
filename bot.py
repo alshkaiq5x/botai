@@ -1117,114 +1117,137 @@ def _parse_hex_color(raw: str | None) -> discord.Color:
     return discord.Color.from_rgb(88, 101, 242)
 
 
-async def _ai_organize_server(guild: discord.Guild, theme: str = "") -> tuple[bool, str]:
-    """ترتيب وتزيين كامل السيرفر الحالي بالذكاء الاصطناعي بدون حذف أي روم أو رسالة."""
+async def _ai_organize_server(guild: discord.Guild, theme: str = "", active_vc: discord.VoiceChannel | None = None) -> tuple[bool, str]:
+    """إعادة تصميم وترتيب كامل السيرفر الحالي بالذكاء: يحذف القديم غير المرتب ويبني نفس السيرفر بشكل أنيق وموحد."""
     me = guild.me
     if me and not me.guild_permissions.manage_channels:
         return False, "رتبة البوت ما بيها صلاحية إدارة الرومات (Manage Channels) أو Administrator."
 
-    cats = [{"id": c.id, "name": c.name} for c in guild.categories[:25]]
-    chans = [
+    old_cats = [c.name for c in guild.categories[:25]]
+    old_chans = [
         {
-            "id": ch.id,
             "name": ch.name,
             "type": "voice" if isinstance(ch, discord.VoiceChannel) else "text",
             "category": ch.category.name if ch.category else None,
         }
         for ch in list(guild.text_channels[:40]) + list(guild.voice_channels[:30])
     ]
-    theme_txt = theme.strip() or "سيرفر دسكورد عربي احترافي ومرتّب وفخم"
+    theme_txt = theme.strip() or f"إعادة تصميم سيرفر ({guild.name}) بشكل فخم وأنيق ومرتب جداً"
     prompt = (
-        "أنت مهندس ومصمم سيرفرات دسكورد محترف.\n"
-        f"السيرفر اسمه: ({guild.name}). الأسلوب المطلوب: ({theme_txt}).\n"
-        f"الأقسام الحالية: {json.dumps(cats, ensure_ascii=False)}\n"
-        f"الرومات الحالية: {json.dumps(chans, ensure_ascii=False)}\n\n"
-        "المطلوب: رتّب وزيّن كامل السيرفر الحالي بدون حذف أي روم! أرجع JSON فقط بهذا الشكل:\n"
+        "أنت مصمم ومهندس سيرفرات دسكورد محترف.\n"
+        f"اسم السيرفر: ({guild.name}). الأسلوب المطلوب: ({theme_txt}).\n"
+        f"الأقسام القديمة: {json.dumps(old_cats, ensure_ascii=False)}\n"
+        f"الرومات القديمة: {json.dumps(old_chans, ensure_ascii=False)}\n\n"
+        "المطلوب: صمّم نسخة جديدة أجمل وأرقى وأكثر ترتيباً من **نفس هذا السيرفر** (حافظ على روح وأغراض الرومات الموجودة وحسّنها وأضف أي روم أساسي ناقص بتصميم موحّد وفخم).\n"
+        "أرجع JSON خام صالح فقط بهذا الشكل:\n"
         "{\n"
-        '  "categories": [{"name": "✦・اسم القسم المزيّن", "channels": [{"id": 123, "new_name": "💬・اسم-الروم"}]}],\n'
-        '  "new_channels": [{"category": "✦・اسم القسم المزيّن", "name": "📢・الاعلانات", "type": "text"}],\n'
-        '  "new_roles": [{"name": "👑 الإدارة", "color": "#F1C40F"}]\n'
+        '  "categories": [\n'
+        '    {\n'
+        '      "name": "✦・الـمـعـلـومـات",\n'
+        '      "channels": [\n'
+        '        {"name": "📜・القوانين", "type": "text", "topic": "قوانين السيرفر"},\n'
+        '        {"name": "📢・الاعلانات", "type": "text", "topic": "آخر الأخبار والتحديثات"}\n'
+        "      ]\n"
+        "    },\n"
+        '    {\n'
+        '      "name": "✦・الـرومـات الـصـوتـيـة",\n'
+        '      "channels": [\n'
+        '        {"name": "🎙️・الـديـوانـيـة", "type": "voice"},\n'
+        '        {"name": "🎮・الألـعـاب", "type": "voice"}\n'
+        "      ]\n"
+        "    }\n"
+        "  ],\n"
+        '  "roles": [{"name": "👑 الإدارة", "color": "#F1C40F"}, {"name": "💎 VIP", "color": "#9B59B6"}]\n'
         "}\n"
         "قواعد صارمة:\n"
-        "1) وزّع كل الرومات الحالية حسب id الصحيح في أقسام منطقية ومزيّنة بإيموجي أنيق (استخدم نفس id من القائمة أعلاه).\n"
-        "2) أضف في new_channels فقط 2 إلى 4 رومات أساسية ناقصة إن وُجدت، وفي new_roles فقط 2 إلى 4 رتب جميلة ناقصة.\n"
-        "3) أسماء الرومات الكتابية قصيرة وجميلة، والصوتية واضحة ومرتّبة.\n"
-        "4) أرجع JSON خام صالح فقط بدون أي شرح."
+        "1) صمّم 4 إلى 6 أقسام متناسقة وأنيقة، بكل قسم 2 إلى 5 رومات (نصية وصوتية) تغطي نفس استخدامات السيرفر القديم بشكل أجمل.\n"
+        "2) وحّد الزخرفة والإيموجي بين كل الأقسام والرومات حتى يكون شكل السيرفر فخم ومتناسق.\n"
+        "3) أرجع JSON خام فقط بدون أي شرح أو كلام إضافي."
     )
     raw = await _generate_text_fast(prompt)
     plan = _extract_json_obj(raw)
-    if not plan:
-        return False, "تعذّر توليد خطة الترتيب بالذكاء الاصطناعي حالياً — جرّب مرة ثانية."
+    plan_cats = (plan.get("categories") or []) if plan else []
+    if not plan or len(plan_cats) < 2:
+        return False, "تعذّر توليد التصميم الجديد بالذكاء الاصطناعي حالياً — لم يتم حذف أي شيء، جرّب مرة ثانية."
 
-    ch_by_id = {ch.id: ch for ch in list(guild.text_channels) + list(guild.voice_channels)}
-    cat_cache: dict[str, discord.CategoryChannel] = {_norm_ar(c.name): c for c in guild.categories}
+    # نحفظ قائمة الرومات والأقسام القديمة لحذفها بأمان بعد نجاح توليد التصميم
+    to_delete_chans = list(guild.text_channels) + list(guild.voice_channels)
+    to_delete_cats = list(guild.categories)
+    deleted_chans = 0
+    deleted_cats = 0
     created_cats = 0
-    moved_renamed = 0
     created_chans = 0
     created_roles = 0
+    first_new_vc: discord.VoiceChannel | None = None
+    first_new_tc: discord.TextChannel | None = None
 
-    # 1) إنشاء/تحديث الأقسام ونقل وتزيين الرومات الموجودة
-    for idx, cat_spec in enumerate((plan.get("categories") or [])[:15]):
+    # 1) بناء الهيكلية الجديدة الأنيقة أولاً (حتى لو البوت بروم صوتي ينتقل للروم الجديد بأمان قبل حذف القديم)
+    for cat_spec in plan_cats[:8]:
         cname = str(cat_spec.get("name", "")).strip()[:90]
         if not cname:
             continue
-        cat_obj = cat_cache.get(_norm_ar(cname))
-        if cat_obj is None:
-            try:
-                cat_obj = await guild.create_category(name=cname, reason="ترتيب السيرفر بالذكاء الاصطناعي")
-                cat_cache[_norm_ar(cname)] = cat_obj
-                created_cats += 1
-                await asyncio.sleep(0.35)
-            except Exception as e:
-                print(f"[سيرفر-AI] create_category err: {e!r}")
-                continue
-        for ch_spec in (cat_spec.get("channels") or [])[:25]:
-            cid = ch_spec.get("id")
-            try:
-                cid = int(cid)
-            except Exception:
-                continue
-            ch_obj = ch_by_id.get(cid)
-            if ch_obj is None:
-                continue
-            new_nm = str(ch_spec.get("new_name", "")).strip()[:90] or ch_obj.name
-            try:
-                edit_kwargs = {}
-                if ch_obj.name != new_nm:
-                    edit_kwargs["name"] = new_nm
-                if ch_obj.category_id != cat_obj.id:
-                    edit_kwargs["category"] = cat_obj
-                if edit_kwargs:
-                    await ch_obj.edit(**edit_kwargs, reason="ترتيب وتزيين السيرفر بالذكاء الاصطناعي")
-                    moved_renamed += 1
-                    await asyncio.sleep(0.35)
-            except Exception as e:
-                print(f"[سيرفر-AI] edit channel {cid} err: {e!r}")
-
-    # 2) إضافة الرومات الأساسية الناقصة
-    existing_ch_norms = {_norm_ar(c.name) for c in list(guild.text_channels) + list(guild.voice_channels)}
-    for nc in (plan.get("new_channels") or [])[:8]:
-        nm = str(nc.get("name", "")).strip()[:90]
-        ctype = str(nc.get("type", "text")).lower().strip()
-        cat_nm = str(nc.get("category", "")).strip()
-        if not nm or _norm_ar(nm) in existing_ch_norms:
-            continue
-        cat_obj = cat_cache.get(_norm_ar(cat_nm)) if cat_nm else None
         try:
-            if ctype == "voice":
-                await guild.create_voice_channel(name=nm, category=cat_obj, reason="ترتيب السيرفر بالذكاء الاصطناعي")
-            else:
-                await guild.create_text_channel(name=nm, category=cat_obj, reason="ترتيب السيرفر بالذكاء الاصطناعي")
-            existing_ch_norms.add(_norm_ar(nm))
-            created_chans += 1
+            cat_obj = await guild.create_category(name=cname, reason="إعادة تصميم وترتيب السيرفر بالذكاء الاصطناعي")
+            created_cats += 1
             await asyncio.sleep(0.35)
         except Exception as e:
-            print(f"[سيرفر-AI] create_channel {nm} err: {e!r}")
+            print(f"[سيرفر-AI] create_category err: {e!r}")
+            continue
+        for ch_spec in (cat_spec.get("channels") or [])[:10]:
+            nm = str(ch_spec.get("name", "")).strip()[:90]
+            ctype = str(ch_spec.get("type", "text")).lower().strip()
+            topic = str(ch_spec.get("topic", "")).strip()[:200]
+            if not nm:
+                continue
+            try:
+                if ctype == "voice":
+                    vc_new = await guild.create_voice_channel(name=nm, category=cat_obj, reason="إعادة تصميم السيرفر بالذكاء")
+                    if first_new_vc is None:
+                        first_new_vc = vc_new
+                else:
+                    tc_new = await guild.create_text_channel(name=nm, category=cat_obj, topic=topic or None, reason="إعادة تصميم السيرفر بالذكاء")
+                    if first_new_tc is None:
+                        first_new_tc = tc_new
+                created_chans += 1
+                await asyncio.sleep(0.35)
+            except Exception as e:
+                print(f"[سيرفر-AI] create_channel {nm} err: {e!r}")
 
-    # 3) إضافة الرتب التنظيمية الناقصة (إذا للبوت صلاحية Manage Roles)
+    # 2) نقل البوت والأعضاء الموجودين بالروم الصوتي النشط إلى الروم الصوتي الجديد قبل حذف القديم
+    if active_vc is not None and first_new_vc is not None:
+        try:
+            for m in list(getattr(active_vc, "members", [])):
+                try:
+                    await m.move_to(first_new_vc, reason="نقل تلقائي للروم الجديد بعد ترتيب السيرفر")
+                except Exception:
+                    pass
+            if guild.voice_client and guild.voice_client.is_connected():
+                await guild.voice_client.move_to(first_new_vc)
+            await asyncio.sleep(0.5)
+        except Exception as e:
+            print(f"[سيرفر-AI] move active_vc err: {e!r}")
+
+    # 3) حذف الرومات والأقسام القديمة لتنظيف السيرفر بالكامل
+    for old_ch in to_delete_chans:
+        try:
+            await old_ch.delete(reason="تنظيف الرومات القديمة بعد إعادة التصميم بالذكاء")
+            deleted_chans += 1
+            await asyncio.sleep(0.30)
+        except Exception as e:
+            print(f"[سيرفر-AI] skip delete ch {old_ch.name}: {e!r}"[:120])
+
+    for old_cat in to_delete_cats:
+        try:
+            await old_cat.delete(reason="تنظيف الأقسام القديمة بعد إعادة التصميم بالذكاء")
+            deleted_cats += 1
+            await asyncio.sleep(0.30)
+        except Exception as e:
+            print(f"[سيرفر-AI] skip delete cat {old_cat.name}: {e!r}"[:120])
+
+    # 4) إضافة الرتب التنظيمية الملوّنة الناقصة
     if me and me.guild_permissions.manage_roles:
         existing_roles = {_norm_ar(r.name) for r in guild.roles}
-        for rs in (plan.get("new_roles") or [])[:6]:
+        for rs in (plan.get("roles") or [])[:8]:
             rname = str(rs.get("name", "")).strip()[:80]
             if not rname or _norm_ar(rname) in existing_roles:
                 continue
@@ -1233,7 +1256,7 @@ async def _ai_organize_server(guild: discord.Guild, theme: str = "") -> tuple[bo
                     name=rname,
                     color=_parse_hex_color(rs.get("color")),
                     hoist=True,
-                    reason="ترتيب السيرفر بالذكاء الاصطناعي",
+                    reason="إعادة تصميم السيرفر بالذكاء الاصطناعي",
                 )
                 existing_roles.add(_norm_ar(rname))
                 created_roles += 1
@@ -1242,13 +1265,20 @@ async def _ai_organize_server(guild: discord.Guild, theme: str = "") -> tuple[bo
                 print(f"[سيرفر-AI] create_role {rname} err: {e!r}")
 
     summary = (
-        f"✅ تم ترتيب وتزيين سيرفر **{guild.name}** بالذكاء الاصطناعي!\n"
-        f"• أقسام جديدة: **{created_cats}**\n"
-        f"• رومات تم ترتيبها وتزيينها: **{moved_renamed}**\n"
-        f"• رومات إضافية أُنشئت: **{created_chans}**\n"
-        f"• رتب ملوّنة أُنشئت: **{created_roles}**"
+        f"✅ تم تنظيف وإعادة تصميم سيرفر **{guild.name}** بشكل أنيق بالكامل!\n"
+        f"• رومات وأقسام قديمة محذوفة: **{deleted_chans}** روم و **{deleted_cats}** قسم\n"
+        f"• أقسام جديدة أنيقة: **{created_cats}**\n"
+        f"• رومات جديدة مرتّبة: **{created_chans}**\n"
+        f"• رتب ملوّنة جديدة: **{created_roles}**"
     )
-    print(f"[سيرفر-AI] organize done on {guild.name}: cats={created_cats} moved={moved_renamed} ch={created_chans} roles={created_roles}")
+    print(f"[سيرفر-AI] clean rebuild done on {guild.name}: del=({deleted_chans},{deleted_cats}) new=({created_cats},{created_chans},{created_roles})")
+    if first_new_tc is not None:
+        try:
+            emb = discord.Embed(title="✨ تم إعادة تصميم السيرفر بالذكاء الاصطناعي", description=summary, color=discord.Color.green())
+            emb.set_footer(text="ALSHKA AI • AI Server Architect")
+            await first_new_tc.send(embed=emb)
+        except Exception:
+            pass
     return True, summary
 
 
@@ -3576,14 +3606,14 @@ class VoiceSession:
                 self._play_audio(CMD_BEEP)
 
             if action == "organize":
-                self.set_status(f"🏗️ جاري ترتيب وتزيين السيرفر بالذكاء الاصطناعي...")
+                self.set_status("🏗️ جاري حذف القديم وإعادة تصميم السيرفر بشكل أنيق...")
                 self.is_generating_image = True
                 try:
-                    ok, msg = await _ai_organize_server(guild, theme=theme)
+                    ok, msg = await _ai_organize_server(guild, theme=theme, active_vc=getattr(self.vc, "channel", None))
                 finally:
                     self.is_generating_image = False
                 self.set_status(msg[:450])
-                return {"status": "ok" if ok else "error", "summary": msg, "instruction": "بلّغ المستخدم بجملة عراقية قصيرة إنك رتّبت وزيّنت السيرفر بالكامل."}
+                return {"status": "ok" if ok else "error", "summary": msg, "instruction": "بلّغ المستخدم بجملة عراقية قصيرة إنك حذفت القديم وأعدت تصميم السيرفر بشكل أنيق."}
 
             if action == "build_theme":
                 self.set_status(f"🏗️ جاري بناء ثيم السيرفر: {theme[:50]}...")
@@ -4462,13 +4492,13 @@ async def imagine_cmd(
     await interaction.followup.send(embed=emb, file=discord.File(io.BytesIO(img_bytes), filename=fname))
 
 
-@bot.tree.command(name="setup_server", description="ترتيب وتعديل أو بناء كامل السيرفر بالذكاء الاصطناعي (للمطور والأدمن فقط)")
+@bot.tree.command(name="setup_server", description="إعادة تصميم وترتيب كامل السيرفر بالذكاء الاصطناعي (للمطور والأدمن فقط)")
 @app_commands.guild_only()
 @app_commands.describe(mode="اختر نوع الترتيب", theme="وصف الأسلوب أو الثيم المطلوب (مثلاً: سيرفر گيمنگ عراقي فخم)")
 @app_commands.choices(
     mode=[
-        app_commands.Choice(name="✨ ترتيب وتزيين السيرفر الحالي (بدون حذف أي روم)", value="organize"),
-        app_commands.Choice(name="🏗️ بناء أقسام ورومات ورتب جديدة حسب ثيم", value="build_theme"),
+        app_commands.Choice(name="✨ إعادة تصميم كامل (يحذف القديم ويبني نفس السيرفر بشكل أجمل)", value="organize"),
+        app_commands.Choice(name="🏗️ إضافة أقسام ورومات جديدة حسب ثيم (بدون حذف القديم)", value="build_theme"),
     ]
 )
 async def setup_server_cmd(
@@ -4485,7 +4515,8 @@ async def setup_server_cmd(
     if mode.value == "build_theme":
         ok, summary = await _ai_build_server_theme(interaction.guild, theme=theme)
     else:
-        ok, summary = await _ai_organize_server(interaction.guild, theme=theme)
+        active_vc = getattr(interaction.guild.voice_client, "channel", None) if interaction.guild.voice_client else None
+        ok, summary = await _ai_organize_server(interaction.guild, theme=theme, active_vc=active_vc)
     color = discord.Color.green() if ok else discord.Color.red()
     emb = discord.Embed(
         title="🏗️ مهندس السيرفر الذكي",
@@ -4493,7 +4524,10 @@ async def setup_server_cmd(
         color=color,
     )
     emb.set_footer(text="ALSHKA AI • AI Server Architect")
-    await interaction.followup.send(embed=emb, ephemeral=True)
+    try:
+        await interaction.followup.send(embed=emb, ephemeral=True)
+    except Exception:
+        pass
 
 
 bot.run(TOKEN)
