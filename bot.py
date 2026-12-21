@@ -421,7 +421,7 @@ def build_system_prompt(
         "3) close_conversation: اذا كالوا الك اسكت او خلص او كافي حتى تغلق المحادثة وترجع لوضع الانتظار. "
         "4) move_to_channel: اذا طلبوا منك تنتقل لروم صوتي ثاني بالاسم. "
         "5) send_chat_message: اذا طلبوا منك تكتب شي او رابط او كود او ملخص بالشات. "
-        "6) remember_user و get_memories و forget_memory: عندك ذاكرة دائمة تحفظ المعلومات عن الأشخاص عبر كل السيرفرات! أي معلومة شخصية يذكرها أحد (اسمه، لقبه، عمره، محافظته، لعبته المفضلة، فريقه، أغنيته المفضلة، أو إذا گلك احفظ/تذكر) احفظها تلقائياً فوراً بـ remember_user بدون تردد، وإذا طلب تنسى شي استخدم forget_memory. "
+        "6) remember_user و get_memories و forget_memory: عندك ذاكرة دائمة تحفظ المعلومات عن الأشخاص عبر كل السيرفرات! قاعدة إلزامية: لا تگول أبداً (حفظت/راح أتذكر) بالكلام فقط بدون ما تستدعي أداة remember_user فعلياً! أي شخص يگلك احفظ اسمي / اسمي فلان / لقبي / محافظتي / لعبتي المفضلة / أو أي معلومة عن نفسه، استدعِ remember_user فوراً، وإذا طلب تنسى شي استخدم forget_memory. "
         "7) set_timer: اذا طلبوا منك تضبط مؤقت او منبه بعد مدة معينة (ثواني او دقايق). "
         "8) update_game_score: لإدارة الألعاب والمسابقات الثقافية وحساب نقاط اللاعبين بالروم. "
         "9) change_bot_settings: لتغيير إعدادات البوت (الصوت لبنت أو رجالي، اللهجة/الأسلوب، مدة السكوت، نغمات التنبيه، وضع النداء، الترحيب التلقائي، أو حماية المغادرة). "
@@ -596,14 +596,17 @@ BOT_TOOLS = types.Tool(
         ),
         types.FunctionDeclaration(
             name="remember_user",
-            description="حفظ معلومة دائمة عن شخص بالسيرفر حتى تتذكرها لاحقاً (مثل اسمه الحقيقي، لعبته المفضلة، لقبه).",
+            description=(
+                "حفظ معلومة دائمة عن الشخص بالذاكرة الدائمة فوراً (مثل: اسمه الحقيقي جبار الشمري، لقبه، عمره، محافظته، لعبته أو أغانيه المفضلة). "
+                "يجب استدعاء هذه الأداة فوراً كلما طلب المستخدم حفظ اسمه أو أي معلومة عنه."
+            ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
-                    "user_name": types.Schema(type=types.Type.STRING, description="اسم الشخص بدسكورد"),
-                    "note": types.Schema(type=types.Type.STRING, description="المعلومة المطلوب حفظها عنه"),
+                    "note": types.Schema(type=types.Type.STRING, description="المعلومة المطلوب حفظها بوضوح (مثال: اسمه الحقيقي جبار الشمري)"),
+                    "user_name": types.Schema(type=types.Type.STRING, description="اسم الشخص بدسكورد (اختياري، يُحدد تلقائياً للمتحدث الحالي)"),
                 },
-                required=["user_name", "note"],
+                required=["note"],
             ),
         ),
         types.FunctionDeclaration(
@@ -1435,6 +1438,7 @@ class VoiceSession:
         self.recent_input_text: str = ""
         self._turn_output_text: str = ""
         self._tool_updated_status: bool = False
+        self._memory_saved_this_turn: bool = False
         self.recent_speakers: list[tuple[float, int, str, float]] = []
         self.speaker_lock = threading.Lock()
         self.last_speaker_id: int | None = None
@@ -2295,21 +2299,26 @@ class VoiceSession:
         if name == "remember_user":
             if not guild:
                 return {"status": "error"}
-            uname = str(args.get("user_name", "")).strip() or caller_name or "مستخدم"
+            raw_uname = str(args.get("user_name", "")).strip()
             note = str(args.get("note", "")).strip()
+            if not note:
+                return {"status": "error", "reason": "المعلومة فارغة"}
             target_uid = caller_uid
+            save_name = caller_name or raw_uname or "مستخدم"
             ch = getattr(self.vc, "channel", None)
-            if ch is not None and uname:
-                u_norm = _norm_ar(uname)
+            if ch is not None and raw_uname:
+                u_norm = _norm_ar(raw_uname)
                 for m in getattr(ch, "members", []):
                     if not getattr(m, "bot", False) and (u_norm in _norm_ar(m.display_name) or _norm_ar(m.display_name) in u_norm):
                         target_uid = m.id
+                        save_name = m.display_name
                         break
-            notes = remember_fact(guild.id, uname, note, user_id=target_uid)
+            notes = remember_fact(guild.id, save_name, note, user_id=target_uid)
             self._tool_updated_status = True
-            self.set_status(f"🧠 حفظت بالذاكرة عن **{uname}**: {note[:80]}")
-            print(f"[ذاكرة] حفظت عن {uname} (uid={target_uid}): {note}")
-            return {"status": "saved", "user_name": uname, "notes": notes}
+            self._memory_saved_this_turn = True
+            self.set_status(f"🧠 حفظت بالذاكرة عن **{save_name}**: {note[:80]}")
+            print(f"[ذاكرة] حفظت عن {save_name} (uid={target_uid}): {note}")
+            return {"status": "saved", "user_name": save_name, "notes": notes}
 
         if name == "get_memories":
             mem = get_guild_memories(guild.id) if guild else {}
@@ -2512,6 +2521,33 @@ class VoiceSession:
 
         return {"status": "unknown_tool"}
 
+    async def _auto_extract_memory_ai(self, guild_id: int, uid: int | None, speaker_name: str, user_text: str):
+        """مستخرج ذاكرة ذكي بالخلفية: يضمن حفظ أي معلومة شخصية أو طلب حفظ حتى لو نسي الموديل الصوتي استدعاء الأداة."""
+        txt = (user_text or "").strip()
+        if len(txt) < 6:
+            return
+        prompt = (
+            f"المستخدم ({speaker_name}) گال بالروم الصوتي: «{txt}».\n"
+            "هل طلب حفظ معلومة أو ذكر معلومة شخصية ثابتة عن نفسه (مثل اسمه الحقيقي، لقبه، عمره، محافظته، عمله، لعبته/أغنيته/فريقه المفضل)؟\n"
+            "- إذا نعم: اكتب المعلومة فقط في سطر واحد مختصر وواضح (مثال: اسمه الحقيقي جبار الشمري).\n"
+            "- إذا لا توجد معلومة شخصية للحفظ (مجرد سلام أو سؤال عادي أو أمر أغنية): اكتب NONE فقط."
+        )
+        client = CLIENTS[API_VERSIONS[0]]
+        for mdl in ("gemini-2.5-flash", "gemini-2.0-flash"):
+            try:
+                resp = await client.aio.models.generate_content(model=mdl, contents=prompt)
+                fact = (getattr(resp, "text", None) or "").strip().splitlines()[0].strip(" -*\"'•")
+                if not fact or fact.upper() == "NONE" or "NONE" in fact.upper() or len(fact) < 3:
+                    return
+                remember_fact(guild_id, speaker_name or "مستخدم", fact[:140], user_id=uid)
+                self.set_status(f"🧠 حفظت بالذاكرة عن **{speaker_name or 'المتحدث'}**: {fact[:80]}")
+                print(f"[ذاكرة-AI] حفظ تلقائي عن {speaker_name} (uid={uid}): {fact}")
+                if self._live_session is not None:
+                    await self._notify_speaker_to_ai(self._live_session, force=True)
+                return
+            except Exception as e:
+                print(f"[ذاكرة-AI] {mdl} err:", repr(e)[:120])
+
     async def recv_loop(self, session):
         while True:
             async for response in session.receive():
@@ -2574,17 +2610,25 @@ class VoiceSession:
                     elif self._turn_output_text and self._turn_allowed():
                         if not self._tool_updated_status:
                             self.set_status(f"🗣️ {self._turn_output_text[:350]}")
-                        if self.guild_id and self.recent_input_text.strip() and not self.allow_greeting_audio:
+                        u_said = self.recent_input_text.strip()
+                        if self.guild_id and u_said and not self.allow_greeting_audio:
+                            spk_uid, spk_name = self._pick_caller()
+                            spk_label = spk_name or self.last_speaker_name or "مستخدم"
                             append_convo_history(
                                 self.guild_id,
-                                self.last_speaker_name or "مستخدم",
-                                self.recent_input_text.strip(),
+                                spk_label,
+                                u_said,
                                 self._turn_output_text.strip(),
                             )
+                            if not self._memory_saved_this_turn:
+                                asyncio.create_task(
+                                    self._auto_extract_memory_ai(self.guild_id, spk_uid, spk_label, u_said)
+                                )
                     self.pending_audio.clear()
                     self.recent_input_text = ""
                     self._turn_output_text = ""
                     self._tool_updated_status = False
+                    self._memory_saved_this_turn = False
                     self.turn_woke = False
                     self.allow_greeting_audio = False
                     self.allow_music_reply = False
