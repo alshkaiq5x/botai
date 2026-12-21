@@ -283,6 +283,7 @@ def _make_chime(freqs: tuple[float, ...], dur_each: float = 0.075, vol: float = 
 
 WAKE_BEEP = _make_chime((660.0, 990.0), 0.065, 0.14)      # نغمة فتح المحادثة مثل أليكسا
 CLOSE_BEEP = _make_chime((660.0, 440.0), 0.06, 0.10)      # نغمة إغلاق المحادثة
+CMD_BEEP = _make_chime((523.25, 659.25, 783.99), 0.05, 0.16)  # نغمة تنفيذ الأمر قبل تشغيل الأغنية
 TIMER_BEEP = _make_chime((880.0, 1175.0, 880.0, 1175.0), 0.09, 0.20)  # نغمة انتهاء المؤقت
 
 
@@ -403,15 +404,37 @@ def _matches_stop_music(text: str) -> bool:
     return any(p in t for p in phrases)
 
 
-def _detect_volume_cmd(text: str) -> float | None:
-    """كشف أوامر رفع أو خفض صوت الأغنية."""
+def _detect_volume_cmd(text: str) -> tuple[str, float] | None:
+    """كشف أوامر التحكم الكامل بالصوت: رفع/خفض/تعيين نسبة/أعلى/أوطى."""
+    if not text:
+        return None
+    import re
+    t = _norm_ar(text)
+    if any(k in t for k in ("صوت", "الصوت", "volume", "vol")):
+        m = re.search(r"(\d{1,3})", t)
+        if m:
+            pct = max(10, min(150, int(m.group(1))))
+            return ("set", pct / 100.0)
+    if any(k in t for k in ("فول صوت", "اعلي شي", "اقصي صوت", "فل صوت", "max volume")):
+        return ("set", 1.2)
+    if any(k in t for k in ("اهدئ صوت", "اهدي صوت", "صوت خفيف", "صوت هادي")):
+        return ("set", 0.3)
+    if any(k in t for k in ("علي الصوت", "ارفع الصوت", "زيد الصوت", "عالي الصوت", "صوت اعلي", "volume up")):
+        return ("delta", 0.2)
+    if any(k in t for k in ("وطي الصوت", "ناصي الصوت", "خفض الصوت", "نزل الصوت", "قلل الصوت", "صوت اقل", "volume down")):
+        return ("delta", -0.2)
+    return None
+
+
+def _detect_pause_resume(text: str) -> str | None:
+    """كشف أوامر الإيقاف المؤقت والاستئناف للأغنية."""
     if not text:
         return None
     t = _norm_ar(text)
-    if any(k in t for k in ("علي الصوت", "ارفع الصوت", "زيد الصوت", "عالي الصوت", "volume up")):
-        return 0.2
-    if any(k in t for k in ("وطي الصوت", "ناصي الصوت", "خفض الصوت", "نزل الصوت", "قلل الصوت", "volume down")):
-        return -0.2
+    if any(k in t for k in ("وقف مؤقت", "ايقاف مؤقت", "ستوب مؤقت", "بوز", "pause")):
+        return "pause"
+    if any(k in t for k in ("كمل الاغنيه", "استئناف", "استأنف", "رجع الاغنيه", "كملها", "شغلها", "resume")):
+        return "resume"
     return None
 
 
@@ -651,7 +674,8 @@ class PlaybackSource(discord.AudioSource):
         self.yt_dl_proc = None
         self.yt_temp_file: str | None = None
         self.yt_title: str = ""
-        self.music_volume: float = 0.55
+        self.music_volume: float = 0.60
+        self.paused: bool = False
         self._music_gen: int = 0
 
     def push(self, pcm24k: bytes):
@@ -758,6 +782,7 @@ class PlaybackSource(discord.AudioSource):
             self.yt_proc = proc
             self.yt_temp_file = local_file
             self.yt_title = title
+            self.paused = False
             self.music_buf.clear()
             self.empty_reads = 0
 
@@ -805,11 +830,11 @@ class PlaybackSource(discord.AudioSource):
             self._music_gen += 1
             proc = self.yt_proc
             dl_proc = self.yt_dl_proc
-            tmp_file = self.yt_temp_file
             self.yt_proc = None
             self.yt_dl_proc = None
             self.yt_temp_file = None
             self.yt_title = ""
+            self.paused = False
             self.music_buf.clear()
         for p in (proc, dl_proc):
             if p is not None:
@@ -823,15 +848,20 @@ class PlaybackSource(discord.AudioSource):
                         p.stdout.close()
                 except Exception:
                     pass
-        if tmp_file:
-            try:
-                if os.path.exists(tmp_file):
-                    os.remove(tmp_file)
-            except Exception:
-                pass
+
+    def toggle_pause(self) -> bool:
+        with self.lock:
+            self.paused = not self.paused
+            return self.paused
+
+    def set_paused(self, val: bool):
+        with self.lock:
+            self.paused = val
 
     def _read_music_frame(self) -> bytes | None:
         with self.lock:
+            if self.paused:
+                return b"\x00" * FRAME_BYTES if (self.yt_proc is not None or self.music_buf) else None
             if len(self.music_buf) >= FRAME_BYTES:
                 chunk = bytes(self.music_buf[:FRAME_BYTES])
                 del self.music_buf[:FRAME_BYTES]
@@ -1032,8 +1062,41 @@ def _ytdlp_download_local(ydl_opts: dict, target: str) -> tuple[str | None, str 
     return None, None
 
 
+_MUSIC_CACHE: dict[str, tuple[str, str]] = {}
+_MUSIC_CACHE_ORDER: list[str] = []
+
+
+def _cache_get_music(key: str) -> tuple[str, str] | None:
+    item = _MUSIC_CACHE.get(key)
+    if item and os.path.exists(item[0]) and os.path.getsize(item[0]) > 1000:
+        return item
+    _MUSIC_CACHE.pop(key, None)
+    return None
+
+
+def _cache_put_music(key: str, fpath: str, title: str):
+    _MUSIC_CACHE[key] = (fpath, title)
+    if key in _MUSIC_CACHE_ORDER:
+        _MUSIC_CACHE_ORDER.remove(key)
+    _MUSIC_CACHE_ORDER.append(key)
+    while len(_MUSIC_CACHE_ORDER) > 10:
+        old_key = _MUSIC_CACHE_ORDER.pop(0)
+        old = _MUSIC_CACHE.pop(old_key, None)
+        if old and os.path.exists(old[0]):
+            try:
+                os.remove(old[0])
+            except Exception:
+                pass
+
+
 def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, dict, str | None]:
-    """استخراج وتحميل الصوت لملف محلي مؤقت: بدون 403 وبدون مشاكل pipe:0."""
+    """استخراج وتحميل الصوت بسرعة لملف محلي مؤقت مع كاش فوري للأغاني السابقة."""
+    cache_key = _norm_ar(query.strip())
+    cached = _cache_get_music(cache_key)
+    if cached:
+        print(f"[موسيقى] تشغيل فوري من الكاش: {cached[1]}")
+        return cached[0], cached[1], {"_local_file": cached[0]}, None
+
     is_url = query.startswith(("http://", "https://"))
     is_yt_url = is_url and _is_youtube_url(query)
     cookiefile = _get_yt_cookiefile()
@@ -1045,11 +1108,13 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, dict, st
         yt_dlp = None
 
     base_opts = {
-        "format": "bestaudio/best",
+        "format": "bestaudio[ext=webm]/bestaudio[ext=opus]/bestaudio/best",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
         "extract_flat": False,
+        "concurrent_fragment_downloads": 4,
+        "socket_timeout": 8,
         "js_runtimes": {"deno": {}, "node": {}},
         "remote_components": ["ejs:github"],
     }
@@ -1481,6 +1546,9 @@ class VoiceSession:
         return True
 
     async def play_youtube_query(self, query: str) -> tuple[bool, str]:
+        # نغمة تنفيذ الأمر فوراً قبل جلب الأغنية حتى يعرف المستخدم إنه استجاب
+        if self.beeps_enabled:
+            self._play_audio(CMD_BEEP)
         self.is_fetching_music = True
         try:
             stream_url, title, hdrs, err = await asyncio.to_thread(_extract_youtube_audio, query)
@@ -1489,6 +1557,8 @@ class VoiceSession:
         if err or not stream_url:
             print(f"[يوتيوب] خطأ: {err}")
             return False, err or "فشل البحث في يوتيوب"
+        if hdrs.get("_local_file"):
+            _cache_put_music(_norm_ar(query.strip()), hdrs["_local_file"], title or query)
         try:
             # إغلاق المحادثة العادية والدخول بوضع الأغاني فقط
             self.convo_open = False
@@ -1511,6 +1581,8 @@ class VoiceSession:
         self.player.stop_music()
         if was_playing:
             self.allow_music_reply = True
+            if self.beeps_enabled:
+                self._play_audio(CLOSE_BEEP)
             print("[يوتيوب] تم إيقاف الأغنية")
         return was_playing
 
@@ -1916,15 +1988,29 @@ class VoiceSession:
                     txt = sc.input_transcription.text
                     print("[سمعتك]", txt)
                     self.recent_input_text = (self.recent_input_text + " " + txt)[-200:]
-                    # أثناء تشغيل الأغنية: استجب فقط لأوامر الأغاني (إيقاف، رفع/خفض الصوت، تشغيل أغنية ثانية) وتجاهل أي كلام ثاني
+                    # أثناء تشغيل الأغنية: استجب فقط لأوامر الأغاني (إيقاف، مؤقت/كمل، رفع/خفض/تعيين الصوت، تشغيل أغنية ثانية) وتجاهل أي كلام ثاني
                     if self.player.is_playing_music():
                         if _matches_stop_music(self.recent_input_text):
                             self.stop_youtube_music()
                             self.recent_input_text = ""
                             continue
-                        vol_delta = _detect_volume_cmd(self.recent_input_text)
-                        if vol_delta is not None:
-                            self.player.music_volume = max(0.15, min(1.0, self.player.music_volume + vol_delta))
+                        pr = _detect_pause_resume(self.recent_input_text)
+                        if pr is not None:
+                            self.player.set_paused(pr == "pause")
+                            if self.beeps_enabled:
+                                self._play_audio(CMD_BEEP)
+                            print(f"[موسيقى] {'إيقاف مؤقت' if pr == 'pause' else 'استئناف'}")
+                            self.recent_input_text = ""
+                            continue
+                        vol_cmd = _detect_volume_cmd(self.recent_input_text)
+                        if vol_cmd is not None:
+                            kind, val = vol_cmd
+                            if kind == "set":
+                                self.player.music_volume = max(0.10, min(1.50, val))
+                            else:
+                                self.player.music_volume = max(0.10, min(1.50, self.player.music_volume + val))
+                            if self.beeps_enabled:
+                                self._play_audio(CMD_BEEP)
                             print(f"[موسيقى] تم تعديل الصوت إلى {int(self.player.music_volume * 100)}%")
                             self.recent_input_text = ""
                             continue
@@ -2074,6 +2160,8 @@ class ControlPanelView(discord.ui.View):
         self.btn_owner_mode.style = discord.ButtonStyle.danger if only_owner else discord.ButtonStyle.success
         self.btn_voice_toggle.label = f"🔊 الصوت: {wake_word}"
         self.btn_wake_toggle.label = "🎙️ النداء: بالاسم" if wake_mode else "🎙️ النداء: مفتوح"
+        is_paused = bool(sess and sess.player.paused)
+        self.btn_pause_yt.label = "▶️ كمل" if is_paused else "⏸️ مؤقت"
 
     def build_embed(self) -> discord.Embed:
         cfg = load_bot_settings()
@@ -2082,15 +2170,21 @@ class ControlPanelView(discord.ui.View):
         wake_word = sess.wake_word if sess else str(cfg.get("wake_word", WAKE_WORD))
         voice = sess.voice_name if sess else str(cfg.get("voice", VOICE))
         wake_mode = sess.wake_mode if sess else bool(cfg.get("wake_mode", True))
-        now_playing = sess.player.yt_title if (sess and sess.player.is_playing_music()) else "لا يوجد"
+        vol_pct = int((sess.player.music_volume if sess else 0.60) * 100)
+        if sess and sess.player.is_playing_music():
+            state_ic = "⏸️ متوقفة مؤقتاً" if sess.player.paused else "▶️ شغّالة"
+            now_playing = f"{state_ic}: {sess.player.yt_title}"
+        else:
+            now_playing = "لا يوجد"
         emb = discord.Embed(
             title=f"🎛️ لوحة تحكم {wake_word}",
-            description="تحكّم بالبوت مباشرة من الأزرار بدون كتابة أوامر (فقط للمطور أو اللي صعّد البوت).",
+            description="تحكّم بالبوت والأغاني والصوت مباشرة من الأزرار (فقط للمطور أو اللي صعّد البوت).",
             color=discord.Color.blurple(),
         )
         emb.add_field(name="الاسم / الصوت", value=f"{wake_word} ({voice})", inline=True)
         emb.add_field(name="وضع الرد", value="👑 المطور فقط" if only_owner else "👥 الكل", inline=True)
         emb.add_field(name="نظام النداء", value="بالاسم فقط" if wake_mode else "مفتوح", inline=True)
+        emb.add_field(name="🔊 مستوى صوت الأغاني", value=f"{vol_pct}%", inline=True)
         emb.add_field(name="🎵 يوتيوب حالياً", value=now_playing, inline=False)
         return emb
 
@@ -2141,7 +2235,20 @@ class ControlPanelView(discord.ui.View):
             return
         await interaction.response.send_modal(PlaySongModal(self.guild_id))
 
-    @discord.ui.button(label="⏹️ وقف الأغنية", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="⏸️ مؤقت", style=discord.ButtonStyle.secondary, row=1)
+    async def btn_pause_yt(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        if not sess.player.is_playing_music():
+            return await interaction.response.send_message("ماكو أغنية تشتغل حالياً.", ephemeral=True)
+        sess.player.toggle_pause()
+        if sess.beeps_enabled:
+            sess._play_audio(CMD_BEEP)
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="⏹️ وقف", style=discord.ButtonStyle.secondary, row=1)
     async def btn_stop_yt(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
@@ -2152,7 +2259,29 @@ class ControlPanelView(discord.ui.View):
         if not stopped:
             await interaction.followup.send("ماكو أغنية تشتغل حالياً.", ephemeral=True)
 
-    @discord.ui.button(label="🔇 اسكت", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="🔉 -20%", style=discord.ButtonStyle.secondary, row=1)
+    async def btn_vol_down(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        sess.player.music_volume = max(0.10, round(sess.player.music_volume - 0.20, 2))
+        if sess.beeps_enabled:
+            sess._play_audio(CMD_BEEP)
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="🔊 +20%", style=discord.ButtonStyle.secondary, row=1)
+    async def btn_vol_up(self, interaction: discord.Interaction, button: discord.ui.Button):
+        sess = await self._check_auth(interaction)
+        if not sess:
+            return
+        sess.player.music_volume = min(1.50, round(sess.player.music_volume + 0.20, 2))
+        if sess.beeps_enabled:
+            sess._play_audio(CMD_BEEP)
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="🔇 اسكت", style=discord.ButtonStyle.secondary, row=2)
     async def btn_quiet(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
@@ -2160,7 +2289,7 @@ class ControlPanelView(discord.ui.View):
         sess.request_close_convo("panel")
         await interaction.response.send_message("🔇 تم إغلاق المحادثة والرجوع لوضع الانتظار.", ephemeral=True)
 
-    @discord.ui.button(label="🚪 خروج", style=discord.ButtonStyle.danger, row=1)
+    @discord.ui.button(label="🚪 خروج", style=discord.ButtonStyle.danger, row=2)
     async def btn_leave(self, interaction: discord.Interaction, button: discord.ui.Button):
         sess = await self._check_auth(interaction)
         if not sess:
