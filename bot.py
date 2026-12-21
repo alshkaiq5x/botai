@@ -5454,4 +5454,12 @@ async def server_unified_cmd(
         pass
 
 
+try:
+    from security_suite import setup_security_suite
+    SECURITY_SUITE = setup_security_suite(bot, OWNER_ID, _data_dir, load_bot_settings, save_bot_settings)
+    print("[SecuritySuite] Enterprise Server Architect & Security Suite loaded")
+except Exception as _sec_e:
+    SECURITY_SUITE = None
+    print("!!! SecuritySuite load error:", repr(_sec_e))
+
 bot.run(TOKEN)
