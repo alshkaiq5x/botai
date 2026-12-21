@@ -1787,20 +1787,92 @@ async def _setup_server_logs_channels(guild: discord.Guild) -> tuple[bool, str]:
     return True, "✅ تم إنشاء وربط كل قنوات اللوق الخاصة بالإدارة وحفظها في `/data`:\n" + "\n".join(lines)
 
 
+async def _ai_restyle_only_server(guild: discord.Guild, theme: str = "") -> tuple[bool, str]:
+    """تزيين وتجميل أسماء كل الأقسام والرومات والرتب الموجودة حالياً فقط — بدون حذف أي شيء وبدون إضافة أي روم أو رتبة."""
+    me = guild.me
+    if me and not me.guild_permissions.manage_channels:
+        return False, "رتبة البوت ما بيها صلاحية Manage Channels أو Administrator."
+
+    snap = _build_server_snapshot(guild)
+    theme_txt = theme.strip() or "تزيين فخم وأنيق وموحّد بإيموجي مرتّب"
+    prompt = (
+        "أنت مصمم سيرفرات دسكورد محترف.\n"
+        f"خريطة السيرفر الحالية:\n{json.dumps(snap, ensure_ascii=False)}\n\n"
+        f"الأسلوب المطلوب للتزيين: ({theme_txt}).\n"
+        "المطلوب: جمّل وزخرف أسماء الأقسام والرومات والرتب الموجودة حالياً فقط بنفس معناها وأغراضها (ممنوع الحذف وممنوع الإضافة!).\n"
+        "أرجع JSON خام فقط بهذا الشكل:\n"
+        "{\n"
+        '  "channels": [{"id": 123, "new_name": "✦・الاسم-المزيّن"}],\n'
+        '  "roles": [{"id": 456, "new_name": "👑 الاسم المزيّن", "color": "#F1C40F"}]\n'
+        "}\n"
+        "قواعد: استخدم نفس id الحقيقي لكل قسم/روم/رتبة من الخريطة أعلاه، وحّد شكل الزخرفة والإيموجي، لا تستخدم كلمة الديوانية، أرجع JSON فقط."
+    )
+    raw = await _generate_text_fast(prompt)
+    plan = _extract_json_obj(raw)
+    if not plan:
+        return False, "تعذّر توليد التزيين حالياً — لم يتغيّر أي شيء، جرّب مرة ثانية."
+
+    ch_map = {c.id: c for c in list(guild.categories) + list(guild.text_channels) + list(guild.voice_channels)}
+    role_map = {r.id: r for r in guild.roles}
+    styled_ch = 0
+    styled_roles = 0
+
+    for item in (plan.get("channels") or [])[:80]:
+        try:
+            cid = int(item.get("id"))
+            new_nm = str(item.get("new_name", "")).strip()[:90]
+            target = ch_map.get(cid)
+            if target and new_nm and target.name != new_nm:
+                await target.edit(name=new_nm, reason="تزيين شكل السيرفر فقط بدون حذف أو إضافة")
+                styled_ch += 1
+                await asyncio.sleep(0.32)
+        except Exception as e:
+            print(f"[سيرفر-AI] restyle ch err: {e!r}"[:120])
+
+    if me and me.guild_permissions.manage_roles:
+        for item in (plan.get("roles") or [])[:30]:
+            try:
+                rid = int(item.get("id"))
+                r = role_map.get(rid)
+                if not r or r.is_default() or r.managed or r >= me.top_role:
+                    continue
+                kw = {}
+                new_nm = str(item.get("new_name", "")).strip()[:80]
+                if new_nm and r.name != new_nm:
+                    kw["name"] = new_nm
+                if item.get("color"):
+                    kw["color"] = _parse_hex_color(item.get("color"))
+                if kw:
+                    await r.edit(**kw, reason="تزيين رتب السيرفر فقط بدون حذف أو إضافة")
+                    styled_roles += 1
+                    await asyncio.sleep(0.32)
+            except Exception as e:
+                print(f"[سيرفر-AI] restyle role err: {e!r}"[:120])
+
+    summary = (
+        f"✨ تم تجميل وتزيين شكل سيرفر **{guild.name}** فقط بدون حذف أو إضافة أي روم!\n"
+        f"• أقسام ورومات تم تزيينها: **{styled_ch}**\n"
+        f"• رتب تم تزيينها وتلوينها: **{styled_roles}**"
+    )
+    print(f"[سيرفر-AI] restyle_only done on {guild.name}: ch={styled_ch} roles={styled_roles}")
+    return True, summary
+
+
 async def _ai_unified_server_command(guild: discord.Guild, request: str, active_vc: discord.VoiceChannel | None = None) -> tuple[bool, str]:
-    """العقل الموحّد للسيرفر: يفهم أي طلب بالعربي/العراقي بالذكاء الاصطناعي وينفّذ الترتيب/التعديل/اللوقات بأمر واحد."""
+    """العقل الموحّد للسيرفر: يفهم أي طلب بالعربي/العراقي بالذكاء الاصطناعي وينفّذ الترتيب/التعديل/التزيين/اللوقات بأمر واحد."""
     req = (request or "").strip() or "رتب السيرفر بالكامل بشكل أنيق وسوي لوقات لكل شي"
     classifier_prompt = (
         "أنت منسّق ذكي لأوامر إدارة سيرفر دسكورد.\n"
         f"طلب المستخدم: «{req}»\n"
         "حلّل الطلب وحدّد ماذا يريد المستخدم بالضبط. أرجع JSON خام فقط بهذا الشكل:\n"
-        '{"mode": "rebuild_clean | build_theme | smart_edit | logs_only", "setup_logs": true, "theme": "وصف مختصر"}\n'
+        '{"mode": "restyle_only | rebuild_clean | build_theme | smart_edit | logs_only", "setup_logs": false, "theme": "وصف مختصر"}\n'
         "القواعد:\n"
-        "- rebuild_clean: إذا طلب إعادة تصميم/ترتيب كامل السيرفر أو مسح القديم وبناء السيرفر بشكل أجمل.\n"
-        "- build_theme: إذا طلب إضافة ثيم جديد فقط بدون مسح القديم.\n"
+        "- restyle_only: إذا طلب تزيين/تعديل شكل وأسماء السيرفر الحالي فقط بدون حذف وبدون إضافة رومات جديدة.\n"
+        "- rebuild_clean: إذا طلب مسح القديم وإعادة تصميم/بناء كامل السيرفر من جديد.\n"
+        "- build_theme: إذا طلب إضافة أقسام ورومات لثيم جديد بدون مسح القديم.\n"
         "- logs_only: إذا طلب فقط إنشاء قنوات اللوق/السجلات بدون تعديل باقي السيرفر.\n"
-        "- smart_edit: إذا طلب تعديل محدد فقط (مثل: سوي روم، غيّر اسم، زيّن الرتب، قسم خاص للإدارة...).\n"
-        "- setup_logs: اجعلها true إذا ذكر اللوق/السجلات/المراقبة/كل شي أو عند rebuild_clean، وإلا false.\n"
+        "- smart_edit: إذا طلب تعديل محدد فقط (مثل: سوي روم، غيّر اسم روم معيّن، قسم خاص للإدارة...).\n"
+        "- setup_logs: اجعلها true فقط إذا ذكر اللوق/السجلات/المراقبة/كل شي أو عند rebuild_clean (ولا تجعلها true مع restyle_only أبداً إلا إذا طلب لوق صراحةً).\n"
         "أرجع JSON فقط."
     )
     raw = await _generate_text_fast(classifier_prompt)
@@ -1813,7 +1885,15 @@ async def _ai_unified_server_command(guild: discord.Guild, request: str, active_
     parts: list[str] = []
     any_ok = False
 
-    if mode == "rebuild_clean":
+    if mode == "restyle_only":
+        ok, msg = await _ai_restyle_only_server(guild, theme=theme)
+        any_ok = any_ok or ok
+        parts.append(msg)
+        if setup_logs:
+            ok_l, msg_l = await _setup_server_logs_channels(guild)
+            any_ok = any_ok or ok_l
+            parts.append(msg_l)
+    elif mode == "rebuild_clean":
         ok, msg = await _ai_organize_server(guild, theme=theme, active_vc=active_vc)
         any_ok = any_ok or ok
         parts.append(msg)
