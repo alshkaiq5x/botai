@@ -293,7 +293,7 @@ def build_system_prompt(style_key: str = "عراقي", wake_mode: bool = True, w
         f"انت {wake_word}، صديق ذكي وعفوي تتكلم مثل بشر حقيقي داخل روم صوتي بدسكورد. "
         + style_desc
         + " لا تقرأ رموز او ايموجي. اذا انقاطعت اسكت فوراً. "
-        "عندك أدوات ذكية استخدمها عند الحاجة: "
+        "عندك أدوات ذكية حقيقية وفعّالة استخدمها فوراً عند الحاجة (ولا تگول أبداً ما أگدر إلا إذا الأداة نفسها رجّعتلك denied): "
         "1) get_room_info: لمعرفة اسم السيرفر والروم والموجودين حالياً ومنو يتكلم. "
         "2) leave_voice_channel: اذا طلبوا منك المغادرة او الخروج من الروم. "
         "3) close_conversation: اذا كالوا الك اسكت او خلص او كافي حتى تغلق المحادثة وترجع لوضع الانتظار. "
@@ -363,11 +363,17 @@ def _matches_leave(text: str) -> bool:
     phrases = (
         "غادر",
         "اطلع من الروم",
+        "اطلعي من الروم",
         "اخرج من الروم",
+        "اخرجي من الروم",
         "اترك الروم",
+        "اتركي الروم",
         "انزل من الروم",
+        "انزلي من الروم",
         "اطلع برا",
+        "اطلعي برا",
         "طلع من الروم",
+        "طلعي من الروم",
         "خروج من الروم",
         "leave",
     )
@@ -378,7 +384,7 @@ def _matches_stop(text: str) -> bool:
     if not text:
         return False
     t = _norm_ar(text)
-    phrases = ("اسكت", "سكت", "خلص", "كافي", "انهاء المحادثه", "اغلق المحادثه", "وقف كلام", "stop")
+    phrases = ("اسكت", "اسكتي", "سكت", "سكتي", "خلص", "كافي", "انهاء المحادثه", "اغلق المحادثه", "وقف كلام", "وقفي كلام", "stop")
     return any(p in t for p in phrases)
 
 
@@ -388,12 +394,16 @@ def _matches_stop_music(text: str) -> bool:
     t = _norm_ar(text)
     phrases = (
         "وقف الاغنيه",
+        "وقفي الاغنيه",
         "اوقف الاغنيه",
         "طفي الاغنيه",
         "سكت الاغنيه",
+        "سكتي الاغنيه",
         "سكر الاغنيه",
+        "سكري الاغنيه",
         "اقفل الاغنيه",
         "وقف الموسيقي",
+        "وقفي الموسيقي",
         "طفي الموسيقي",
         "وقف اليوتيوب",
         "طفي اليوتيوب",
@@ -401,6 +411,9 @@ def _matches_stop_music(text: str) -> bool:
         "ستوب اغنيه",
         "طفي الاغاني",
         "وقف الاغاني",
+        "وقفي الاغاني",
+        "سكت الاغاني",
+        "سكتي الاغاني",
         "stop music",
         "stop song",
     )
@@ -446,7 +459,11 @@ def _matches_play_trigger(text: str) -> bool:
     if not text:
         return False
     t = _norm_ar(text)
-    triggers = ("شغل", "حط اغنيه", "حطلي", "اسمعني", "سمعني", "غير الاغنيه", "بدل الاغنيه", "اريد اغنيه", "play")
+    triggers = (
+        "شغل", "شغلي", "حط اغنيه", "حطي اغنيه", "حطلي", "حطيلي",
+        "اسمعني", "سمعني", "سمعيني", "غير الاغنيه", "غيري الاغنيه",
+        "بدل الاغنيه", "بدلي الاغنيه", "اريد اغنيه", "play",
+    )
     return any(k in t for k in triggers)
 
 
@@ -1485,7 +1502,11 @@ class VoiceSession:
         if totals:
             best_uid = max(totals, key=totals.get)
             return best_uid, names[best_uid]
-        return self.last_speaker_id, self.last_speaker_name
+        if self.last_speaker_id is not None:
+            return self.last_speaker_id, self.last_speaker_name
+        if self.only_owner:
+            return self.owner_id, self.last_speaker_name
+        return None, ""
 
     def touch_activity(self):
         self.last_activity = time.monotonic()
@@ -1920,9 +1941,13 @@ class VoiceSession:
             return {"status": "ignored", "instruction": "لا تتكلم لأن هناك أغنية مشغّلة حالياً."}
 
         if name == "leave_voice_channel":
-            if not self.wake_word or self.convo_open or _matches_wake(self.recent_input_text, self.wake_word):
+            if self.leave_requested:
+                self.allow_greeting_audio = True
+                return {"status": "leaving", "instruction": "ودّع المستخدم بجملة عراقية قصيرة جداً مثل مع السلامة."}
+            if not self._wake_active() or self.turn_woke or self.convo_open or _matches_wake(self.recent_input_text, self.wake_word):
                 if self.request_leave(f"tool:{fc.id}", caller_uid):
-                    return {"status": "leaving", "instruction": "ودّع المستخدم بجملة عراقية قصيرة جداً."}
+                    self.allow_greeting_audio = True
+                    return {"status": "leaving", "instruction": "ودّع المستخدم بجملة عراقية قصيرة جداً مثل مع السلامة."}
                 return {"status": "denied", "instruction": "اعتذر بلطف وگول إن بس المشرف أو اللي دخّلك يگدر يطلعك من الروم."}
             return {"status": "ignored", "instruction": "لا تغادر ولا تتكلم لأن المستخدم لم ينادك."}
 
@@ -1933,7 +1958,7 @@ class VoiceSession:
 
         if name == "close_conversation":
             self.request_close_convo("tool")
-            return {"status": "closed"}
+            return {"status": "closed", "instruction": "تم إغلاق المحادثة، ابقى ساكت."}
 
         if name == "move_to_channel":
             target_q = _norm_ar(str(args.get("channel_name", "")).strip())
