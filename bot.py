@@ -730,9 +730,6 @@ class PlaybackSource(discord.AudioSource):
                 "--remote-components", "ejs:github",
                 "-o", "-",
             ]
-            cookiefile = _get_yt_cookiefile()
-            if cookiefile:
-                yt_cmd += ["--cookies", cookiefile]
             proxy = os.getenv("YT_PROXY", "").strip()
             if proxy:
                 yt_cmd += ["--proxy", proxy]
@@ -1008,34 +1005,6 @@ def _extract_via_pytubefix(query: str) -> tuple[str | None, str | None, dict, st
         return None, None, {}, str(e)
 
 
-_COOKIE_FILE_CACHE: str | None = None
-
-
-def _get_yt_cookiefile() -> str | None:
-    """تحميل كوكيز يوتيوب من متغير YOUTUBE_COOKIES على Railway أو من ملف cookies.txt إن وجد."""
-    global _COOKIE_FILE_CACHE
-    if _COOKIE_FILE_CACHE and os.path.exists(_COOKIE_FILE_CACHE):
-        return _COOKIE_FILE_CACHE
-    raw = os.getenv("YOUTUBE_COOKIES", "").strip()
-    if raw:
-        try:
-            if "\\n" in raw and "\n" not in raw:
-                raw = raw.replace("\\n", "\n")
-            path = "/tmp/yt_cookies.txt" if os.path.isdir("/tmp") else "yt_cookies.txt"
-            Path(path).write_text(raw, encoding="utf-8")
-            _COOKIE_FILE_CACHE = path
-            print("[موسيقى] تم تحميل YOUTUBE_COOKIES من متغيرات البيئة")
-            return path
-        except Exception as e:
-            print("[موسيقى] خطأ كتابة الكوكيز:", repr(e))
-    for cand in (_data_dir / "cookies.txt", Path("cookies.txt")):
-        if cand.exists() and cand.stat().st_size > 20:
-            _COOKIE_FILE_CACHE = str(cand)
-            print(f"[موسيقى] تم تحميل الكوكيز من الملف: {cand}")
-            return _COOKIE_FILE_CACHE
-    return None
-
-
 def _ytdlp_download_local(ydl_opts: dict, target: str) -> tuple[str | None, str | None]:
     """تحميل الصوت عبر yt-dlp لملف مؤقت محلي (يتفادى 403 ومشاكل pipe:0 مع m4a نهائياً)."""
     import yt_dlp
@@ -1099,7 +1068,6 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, dict, st
 
     is_url = query.startswith(("http://", "https://"))
     is_yt_url = is_url and _is_youtube_url(query)
-    cookiefile = _get_yt_cookiefile()
     last_err = None
 
     try:
@@ -1118,8 +1086,6 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, dict, st
         "js_runtimes": {"deno": {}, "node": {}},
         "remote_components": ["ejs:github"],
     }
-    if cookiefile:
-        base_opts["cookiefile"] = cookiefile
     proxy = os.getenv("YT_PROXY", "").strip()
     if proxy:
         base_opts["proxy"] = proxy
@@ -1137,8 +1103,8 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, dict, st
             return None, None, {}, f"تعذّر تشغيل الرابط: {e}"
         return None, None, {}, "تعذّر استخراج الصوت من هذا الرابط"
 
-    # 2) للبحث بالاسم بدون كوكيز: نبدأ بـ SoundCloud أولاً
-    if not is_url and not cookiefile and yt_dlp is not None:
+    # 2) للبحث بالاسم: نبدأ بـ SoundCloud أولاً (سريع ومباشر بدون كوكيز)
+    if not is_url and yt_dlp is not None:
         cleaned = _clean_music_query(query)
         try:
             fpath, title = _ytdlp_download_local(base_opts, f"scsearch1:{cleaned}")
@@ -1148,12 +1114,20 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, dict, st
         except Exception as e:
             print(f"[موسيقى] SoundCloud لم يجد نتيجة لـ ({cleaned}): {str(e)[:80]}")
 
-    # 3) محاولة يوتيوب عبر yt-dlp (تحميل مباشر لملف محلي — بدون 403 وبدون مشاكل pipe:0)
+    # 3) محاولة يوتيوب عبر pytubefix (بدون كوكيز)
+    stream_url, title, pt_hdrs, err = _extract_via_pytubefix(query)
+    if stream_url:
+        print(f"[موسيقى] تم الجلب والتحميل عبر pytubefix: {title}")
+        return stream_url, title or query, pt_hdrs, None
+    if err:
+        last_err = err
+        print(f"[موسيقى] pytubefix فشل: {err[:120]}")
+
+    # 4) محاولة يوتيوب عبر yt-dlp (بدون كوكيز)
     if yt_dlp is not None:
         yt_target = query if is_yt_url else f"ytsearch1:{query}"
         yt_opts = dict(base_opts)
-        if not cookiefile:
-            yt_opts["extractor_args"] = {"youtube": {"player_client": ["mweb", "android_vr", "tv_embedded"]}}
+        yt_opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "mweb", "tv_embedded"]}}
         try:
             fpath, title = _ytdlp_download_local(yt_opts, yt_target)
             if fpath:
@@ -1163,27 +1137,7 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, dict, st
             last_err = str(e)
             print(f"[موسيقى] yt-dlp يوتيوب فشل: {last_err[:120]}")
 
-    # 4) محاولة يوتيوب عبر pytubefix (تحميل مباشر لملف مؤقت بدون 403)
-    stream_url, title, pt_hdrs, err = _extract_via_pytubefix(query)
-    if stream_url:
-        print(f"[موسيقى] تم الجلب والتحميل عبر pytubefix: {title}")
-        return stream_url, title or query, pt_hdrs, None
-    if err:
-        last_err = err
-        print(f"[موسيقى] pytubefix فشل: {err[:120]}")
-
-    # 5) بديل SoundCloud للبحث بالاسم في حال فشل يوتيوب
-    if not is_url and yt_dlp is not None:
-        cleaned = _clean_music_query(query)
-        try:
-            fpath, title = _ytdlp_download_local(base_opts, f"scsearch1:{cleaned}")
-            if fpath:
-                print(f"[موسيقى] تم التحميل عبر SoundCloud ({cleaned}): {title}")
-                return fpath, title or cleaned, {"_local_file": fpath}, None
-        except Exception as e:
-            last_err = str(e)
-
-    # 6) إذا كان رابط يوتيوب وانحظر على السيرفر: نبحث عن نفس العنوان بالضبط في SoundCloud فقط
+    # 5) إذا كان رابط يوتيوب وانحظر على السيرفر: نبحث عن نفس العنوان بالضبط في SoundCloud فقط
     if is_yt_url and yt_dlp is not None:
         yt_title = _oembed_youtube_title(query)
         if yt_title:
@@ -1211,10 +1165,7 @@ def _extract_youtube_audio(query: str) -> tuple[str | None, str | None, dict, st
             except Exception as e:
                 last_err = str(e)
 
-    return None, None, {}, (
-        "يوتيوب حظر هذا السيرفر (حماية البوتات) وما لگيت نفس الأغنية على SoundCloud — "
-        "جرّب تكتب اسم أغنية معروفة أو رابط SoundCloud (أو أضف YOUTUBE_COOKIES بإعدادات Railway لفتح كل روابط يوتيوب)."
-    )
+    return None, None, {}, "ما گدرت أشغّل هالأغنية حالياً — جرّب تكتب اسم الأغنية أو استخدم رابط SoundCloud."
 
 
 class GeminiSink(voice_recv.AudioSink):
